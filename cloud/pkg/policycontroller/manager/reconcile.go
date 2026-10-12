@@ -50,6 +50,7 @@ const (
 	objectSyncRepairMaximumBackoff = 5 * time.Minute
 	policyControllerRetryQPS       = 10
 	policyControllerRetryBurst     = 100
+	rbacResyncRequestName          = "__policycontroller_rbac_resync__"
 	nodeRetryRequestPrefix         = "__policycontroller_node__/"
 	legacySyncRetryRequestPrefix   = "__policycontroller_legacy_sync__/"
 )
@@ -73,6 +74,9 @@ type Controller struct {
 }
 
 func (c *Controller) Reconcile(ctx context.Context, request controllerruntime.Request) (controllerruntime.Result, error) {
+	if request.Namespace == "" && request.Name == rbacResyncRequestName {
+		return c.reconcileRBAC(ctx)
+	}
 	if nodeName, ok := nodeNameFromRetryRequest(request); ok {
 		return c.reconcileNodeEvent(ctx, nodeName)
 	}
@@ -157,6 +161,67 @@ func objectSyncObjectUID(name string) string {
 		return ""
 	}
 	return name[separator+1:]
+}
+
+// RBAC events share one queue key. API reads happen here, where failures are
+// retried, instead of in event predicates/mappers that can silently lose events.
+func (c *Controller) reconcileRBAC(ctx context.Context) (controllerruntime.Result, error) {
+	accesses := &policyv1alpha1.ServiceAccountAccessList{}
+	if err := c.Reader.List(ctx, accesses); err != nil {
+		return controllerruntime.Result{}, fmt.Errorf("failed to list serviceaccountaccess for RBAC resync: %w", err)
+	}
+	var failures []error
+	requeue := false
+	for i := range accesses.Items {
+		acc := &accesses.Items[i]
+		if acc.DeletionTimestamp != nil {
+			continue
+		}
+		result, err := c.syncRules(ctx, acc)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("failed to sync RBAC for %s/%s: %w", acc.Namespace, acc.Name, err))
+		}
+		requeue = requeue || result.Requeue || result.RequeueAfter > 0
+	}
+	return controllerruntime.Result{Requeue: requeue}, errors.Join(failures...)
+}
+
+func mapRBACEvent(context.Context, client.Object) []controllerruntime.Request {
+	return []controllerruntime.Request{{NamespacedName: client.ObjectKey{Name: rbacResyncRequestName}}}
+}
+
+// Controller-owned access objects use the ServiceAccount name. Enqueue without
+// API calls: Reconcile validates live SA/Pod/Node membership and retries errors.
+func mapPodEvent(_ context.Context, object client.Object) []controllerruntime.Request {
+	pod, ok := object.(*corev1.Pod)
+	if !ok || pod == nil || pod.Spec.NodeName == "" || pod.Spec.ServiceAccountName == "" {
+		return nil
+	}
+	return []controllerruntime.Request{{NamespacedName: client.ObjectKey{Namespace: pod.Namespace, Name: pod.Spec.ServiceAccountName}}}
+}
+
+func mapServiceAccountEvent(_ context.Context, object client.Object) []controllerruntime.Request {
+	sa, ok := object.(*corev1.ServiceAccount)
+	if !ok || sa == nil {
+		return nil
+	}
+	return []controllerruntime.Request{{NamespacedName: client.ObjectKeyFromObject(sa)}}
+}
+
+func podEventPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, oldOK := e.ObjectOld.(*corev1.Pod)
+			newPod, newOK := e.ObjectNew.(*corev1.Pod)
+			if !oldOK || !newOK || oldPod == nil || newPod == nil {
+				return false
+			}
+			return oldPod.UID != newPod.UID ||
+				oldPod.Spec.NodeName != newPod.Spec.NodeName ||
+				oldPod.Spec.ServiceAccountName != newPod.Spec.ServiceAccountName ||
+				(oldPod.DeletionTimestamp == nil) != (newPod.DeletionTimestamp == nil)
+		},
+	}
 }
 
 // ensureServiceAccountAccess restores a controller-owned access object when a
@@ -590,22 +655,12 @@ func (c *Controller) SetupWithManager(ctx context.Context, mgr controllerruntime
 		For(&policyv1alpha1.ServiceAccountAccess{}).
 		Watches(&reliablesyncsv1alpha1.ObjectSync{}, handler.EnqueueRequestsFromMapFunc(c.mapObjectSyncFunc), builder.WithPredicates(objectSyncDeletePredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(c.mapNodeFunc), builder.WithPredicates(edgeNodeCreatePredicate())).
-		Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(c.mapRolesFunc), builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return c.filterResource(ctx, object)
-		}))).
-		Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(c.mapRolesFunc), builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return c.filterResource(ctx, object)
-		}))).
-		Watches(&rbacv1.ClusterRole{}, handler.EnqueueRequestsFromMapFunc(c.mapRolesFunc), builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return c.filterResource(ctx, object)
-		}))).
-		Watches(&rbacv1.Role{}, handler.EnqueueRequestsFromMapFunc(c.mapRolesFunc), builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return c.filterResource(ctx, object)
-		}))).
-		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(c.mapObjectFunc), builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return c.filterObject(ctx, object)
-		}))).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(c.mapObjectFunc), builder.WithPredicates(c.podEventPredicate(ctx))).
+		Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapRBACEvent)).
+		Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapRBACEvent)).
+		Watches(&rbacv1.ClusterRole{}, handler.EnqueueRequestsFromMapFunc(mapRBACEvent)).
+		Watches(&rbacv1.Role{}, handler.EnqueueRequestsFromMapFunc(mapRBACEvent)).
+		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(mapServiceAccountEvent)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapPodEvent), builder.WithPredicates(podEventPredicate())).
 		Complete(c)
 }
 
@@ -635,6 +690,9 @@ func getNodeListOfServiceAccountAccess(ctx context.Context, reader client.Reader
 	}
 
 	var nodeMap = make(map[string]bool)
+	// Reuse one API snapshot for this reconciliation. Listing all edge nodes for
+	// every Pod's node makes this path quadratic in the fleet size.
+	var edgeNodes map[string]struct{}
 	for _, pod := range podList.Items {
 		if pod.Spec.NodeName == "" {
 			continue
@@ -642,7 +700,20 @@ func getNodeListOfServiceAccountAccess(ctx context.Context, reader client.Reader
 		if nodeMap[pod.Spec.NodeName] {
 			continue
 		}
-		if !isEdgeNode(ctx, reader, pod.Spec.NodeName) {
+		if edgeNodes == nil {
+			edgeNodeList := &corev1.NodeList{}
+			selector := labels.SelectorFromSet(labels.Set{
+				commonconstants.EdgeNodeRoleKey: commonconstants.EdgeNodeRoleValue,
+			})
+			if err := reader.List(ctx, edgeNodeList, &client.ListOptions{LabelSelector: selector}); err != nil {
+				return nil, fmt.Errorf("failed to list edge nodes for serviceaccountaccess %s/%s: %w", acc.Namespace, acc.Name, err)
+			}
+			edgeNodes = make(map[string]struct{}, len(edgeNodeList.Items))
+			for i := range edgeNodeList.Items {
+				edgeNodes[edgeNodeList.Items[i].Name] = struct{}{}
+			}
+		}
+		if _, exists := edgeNodes[pod.Spec.NodeName]; !exists {
 			continue
 		}
 		nodeMap[pod.Spec.NodeName] = true
