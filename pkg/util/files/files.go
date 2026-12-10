@@ -17,6 +17,7 @@ limitations under the License.
 package files
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -72,6 +73,15 @@ func AtomicFileCopy(src, dst string) error {
 	}
 	defer source.Close()
 
+	return atomicWrite(dst, source, sourceFileStat.Mode().Perm())
+}
+
+// AtomicWriteFile replaces a file after its new contents have been written and synced.
+func AtomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	return atomicWrite(path, bytes.NewReader(data), mode)
+}
+
+func atomicWrite(dst string, source io.Reader, mode os.FileMode) error {
 	destinationDir := filepath.Dir(dst)
 	temporary, err := os.CreateTemp(destinationDir, "."+filepath.Base(dst)+".kubeedge-upgrade-*")
 	if err != nil {
@@ -85,13 +95,13 @@ func AtomicFileCopy(src, dst string) error {
 		}
 	}()
 
-	if err := temporary.Chmod(sourceFileStat.Mode().Perm()); err != nil {
+	if err := temporary.Chmod(mode); err != nil {
 		_ = temporary.Close()
 		return fmt.Errorf("failed to set temporary destination mode for %s, err: %v", dst, err)
 	}
 	if _, err := io.Copy(temporary, source); err != nil {
 		_ = temporary.Close()
-		return fmt.Errorf("failed to copy %s to temporary destination for %s, err: %v", src, dst, err)
+		return fmt.Errorf("failed to write temporary destination for %s: %w", dst, err)
 	}
 	if err := temporary.Sync(); err != nil {
 		_ = temporary.Close()

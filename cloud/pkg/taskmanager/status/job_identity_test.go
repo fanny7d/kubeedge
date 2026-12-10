@@ -172,3 +172,25 @@ func TestNodeJobStatusPreservesJobIdentityAndTimeoutForEachJob(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigUpdateReplayKeepsOriginalAction(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	backup := ops.ConfigUpdateJobActionStatus{Action: ops.ConfigUpdateJobActionBackUp, Status: metav1.ConditionTrue}
+	update := ops.ConfigUpdateJobActionStatus{Action: ops.ConfigUpdateJobActionUpdate, Status: metav1.ConditionFalse}
+	job := &ops.ConfigUpdateJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "config-job", UID: "original-uid"},
+		Status: ops.ConfigUpdateJobStatus{NodeStatus: []ops.ConfigUpdateJobNodeTaskStatus{{
+			NodeName: "test-node", Phase: ops.NodeTaskPhaseInProgress,
+			LastActivityTime: &now, ActionFlow: []ops.ConfigUpdateJobActionStatus{backup, update},
+		}}},
+	}
+	client := crdfake.NewSimpleClientset(job)
+	require.NoError(t, tryUpdateConfigUpdateJobStatus(ctx, client, TryUpdateStatusOptions{
+		JobName: job.Name, JobUID: job.UID, NodeName: "test-node",
+		Phase: ops.NodeTaskPhaseInProgress, ActionStatus: &backup,
+	}))
+	stored, err := client.OperationsV1alpha2().ConfigUpdateJobs().Get(ctx, job.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, job.Status, stored.Status)
+}

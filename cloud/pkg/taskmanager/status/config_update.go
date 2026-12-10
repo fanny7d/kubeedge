@@ -19,6 +19,7 @@ package status
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -67,11 +68,11 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 		if !ok {
 			return fmt.Errorf("invalid configupdate action status type %T", opts.ActionStatus)
 		}
-		if n := len(nodeStatus.ActionFlow); n > 0 {
-			last := nodeStatus.ActionFlow[n-1]
-			if last.Action == actionStatus.Action && last.Status == actionStatus.Status {
-				return nil
-			}
+		// EdgeCore can replay the full configuration update after reconnecting.
+		if slices.ContainsFunc(nodeStatus.ActionFlow, func(previous operationsv1alpha2.ConfigUpdateJobActionStatus) bool {
+			return previous.Action == actionStatus.Action && previous.Status == actionStatus.Status
+		}) {
+			return nil
 		}
 		nodeStatus.ActionFlow = append(nodeStatus.ActionFlow, *actionStatus)
 	}

@@ -77,10 +77,15 @@ func (h *ConfigUpdateJobHandler) UpdateNodeTaskStatus(
 	}
 
 	phase := operationsv1alpha2.NodeTaskPhaseInProgress
+	reason := actionStatus.Reason
 	if isFinalAction {
 		phase = operationsv1alpha2.NodeTaskPhaseSuccessful
-		if !upmsg.Succ {
+		if !upmsg.Succ || actionStatus.Action == operationsv1alpha2.ConfigUpdateJobActionRollBack {
 			phase = operationsv1alpha2.NodeTaskPhaseFailure
+			reason = upmsg.Reason
+			if reason == "" && actionStatus.Action == operationsv1alpha2.ConfigUpdateJobActionRollBack {
+				reason = "the configuration update was rolled back"
+			}
 		}
 	}
 
@@ -89,7 +94,7 @@ func (h *ConfigUpdateJobHandler) UpdateNodeTaskStatus(
 		JobUID:       jobUID,
 		NodeName:     nodeName,
 		Phase:        phase,
-		Reason:       actionStatus.Reason,
+		Reason:       reason,
 		ExtendInfo:   upmsg.Extend,
 		ActionStatus: actionStatus,
 	})

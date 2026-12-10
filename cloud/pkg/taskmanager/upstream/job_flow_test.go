@@ -253,6 +253,8 @@ func TestDispatchAndReportAllJobTypes(t *testing.T) {
 				require.Equal(t, node, update.NodeName)
 				if i < len(tt.flow)-1 {
 					require.Equal(t, ops.NodeTaskPhaseInProgress, update.Phase)
+				} else if tt.resource == ops.ResourceConfigUpdateJob && action == string(ops.ConfigUpdateJobActionRollBack) {
+					require.Equal(t, ops.NodeTaskPhaseFailure, update.Phase)
 				} else {
 					require.Equal(t, ops.NodeTaskPhaseSuccessful, update.Phase)
 				}

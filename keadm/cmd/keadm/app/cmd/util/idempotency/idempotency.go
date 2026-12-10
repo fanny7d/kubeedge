@@ -17,6 +17,7 @@ limitations under the License.
 package idempotency
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,11 +34,16 @@ var idempotencyRecord = filepath.Join(constants.KubeEdgePath, "idempotency_recor
 // Occupy creates a idempotencyRecord file to indicate that mutually exclusive commands are already running.
 // If returns true, it means the file already exists or an error an error occurred.
 func Occupy() (bool, error) {
-	if IsOccupied() {
+	f, err := os.OpenFile(idempotencyRecord, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
 		return true, nil
 	}
-	if _, err := os.Create(idempotencyRecord); err != nil {
-		return true, fmt.Errorf("failed to create idempotency_record file, err: %v", err)
+	if err != nil {
+		return true, fmt.Errorf("failed to create idempotency_record file, err: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(idempotencyRecord)
+		return true, err
 	}
 	return false, nil
 }

@@ -76,6 +76,7 @@ func (t *TaskManager) RestartPolicy() *core.ModuleRestartPolicy {
 
 func (t TaskManager) Start() {
 	ctx := beehiveContext.GetContext()
+	go replayConfigUpdateResults(ctx, t.logger)
 	for {
 		select {
 		case <-ctx.Done():

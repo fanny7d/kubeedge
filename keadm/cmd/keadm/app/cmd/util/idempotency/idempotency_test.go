@@ -17,6 +17,8 @@ limitations under the License.
 package idempotency
 
 import (
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,7 +26,7 @@ import (
 
 func TestIdemptencyRecord(t *testing.T) {
 	src := idempotencyRecord
-	idempotencyRecord = "idempotency_record"
+	idempotencyRecord = filepath.Join(t.TempDir(), "idempotency_record")
 
 	defer func() {
 		idempotencyRecord = src
@@ -41,4 +43,32 @@ func TestIdemptencyRecord(t *testing.T) {
 	err = Release()
 	assert.NoError(t, err)
 	assert.False(t, IsOccupied())
+}
+
+func TestOccupyHasSingleOwner(t *testing.T) {
+	old := idempotencyRecord
+	idempotencyRecord = filepath.Join(t.TempDir(), "idempotency_record")
+	t.Cleanup(func() { idempotencyRecord = old })
+
+	results := make(chan bool, 16)
+	var workers sync.WaitGroup
+	for range cap(results) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			occupied, err := Occupy()
+			assert.NoError(t, err)
+			results <- !occupied && err == nil
+		}()
+	}
+	workers.Wait()
+	close(results)
+	owners := 0
+	for owner := range results {
+		if owner {
+			owners++
+		}
+	}
+	assert.Equal(t, 1, owners)
+	assert.NoError(t, Release())
 }

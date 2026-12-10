@@ -35,6 +35,7 @@ var OccupiedError = errors.New("the mutually exclusive command is being executed
 
 type baseUpgradeExecutor struct {
 	currentVersion string
+	occupied       bool
 
 	cfg *cfgv1alpha2.EdgeCoreConfig
 }
@@ -54,6 +55,7 @@ func (executor *baseUpgradeExecutor) prePreRun(configpath string) error {
 	if occupied {
 		return OccupiedError
 	}
+	executor.occupied = true
 
 	// Parse the edgecore config file.
 	cfg, err := util.ParseEdgecoreConfig(configpath)
@@ -83,10 +85,12 @@ func (executor *baseUpgradeExecutor) postPreRun(prerunHook string) error {
 
 func (executor *baseUpgradeExecutor) release() {
 	// Release the occupied resource.
-	if idempotency.IsOccupied() {
-		if err := idempotency.Release(); err != nil {
-			klog.Errorf("failed to release the occupied command execution, err: %v", err)
-		}
+	if !executor.occupied {
+		return
+	}
+	executor.occupied = false
+	if err := idempotency.Release(); err != nil {
+		klog.Errorf("failed to release the occupied command execution, err: %v", err)
 	}
 }
 

@@ -19,6 +19,11 @@ package actions
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	operations "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
 )
 
 const (
@@ -84,4 +89,20 @@ func TestBuildConfigUpdateArgsEmptyFields(t *testing.T) {
 	if args[0] != testConfigUpdateCommand || args[1] != testConfigUpdateSetFlag || args[2] != "" {
 		t.Fatalf("unexpected args for empty update fields: %v", args)
 	}
+}
+
+func TestConfigUpdateServicePreservesJobAndArguments(t *testing.T) {
+	timeout := uint32(120)
+	args := configUpdateServiceArgs("kubeedge-config-update", "/usr/local/bin/keadm",
+		configupdate.Job{Reference: "job~original-uid", Node: "test-node"},
+		&operations.ConfigUpdateJobSpec{
+			UpdateFields:   map[string]string{"modules.edgeHub.projectID": "value ${suffix}"},
+			TimeoutSeconds: &timeout,
+		},
+	)
+	require.Equal(t, []string{
+		"--quiet", "--wait", "--collect", "--unit=kubeedge-config-update", "--", "/usr/local/bin/keadm",
+		"config-update", "--set", "modules.edgeHub.projectID=value $${suffix}",
+		"--job-reference=job~original-uid", "--job-node=test-node", "--job-timeout=120",
+	}, args)
 }

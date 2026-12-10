@@ -20,25 +20,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 
-	"github.com/go-logr/logr"
 	klog "k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
+	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
-	"github.com/kubeedge/kubeedge/pkg/util/execs"
 )
 
 func newConfigUpdateJobRunner() *ActionRunner {
 	logger := klog.Background().WithName("config-update-job-runner")
-	handler := configUpdateJobActionHandler{
-		logger: logger,
-	}
+	handler := configUpdateJobActionHandler{}
 	runner := &ActionRunner{
 		Flow:               actionflow.FlowConfigUpdateJob,
 		ReportActionStatus: handler.reportActionStatus,
@@ -46,79 +45,72 @@ func newConfigUpdateJobRunner() *ActionRunner {
 		Logger:             logger,
 	}
 	runner.addAction(string(operationsv1alpha2.ConfigUpdateJobActionCheck), handler.checkItems)
-	runner.addAction(string(operationsv1alpha2.ConfigUpdateJobActionBackUp), handler.backup)
-	runner.addAction(string(operationsv1alpha2.ConfigUpdateJobActionUpdate), handler.updateConfig)
-	runner.addAction(string(operationsv1alpha2.ConfigUpdateJobActionRollBack), handler.rollback)
+	runner.addAction(string(operationsv1alpha2.ConfigUpdateJobActionBackUp), handler.startConfigUpdate)
 	return runner
 }
 
-type configUpdateJobActionResponse struct {
-	baseActionResponse
-}
+type configUpdateJobActionHandler struct{}
 
-// Check that configUpdateJobActionResponse implements ActionResponse interface.
-var _ ActionResponse = (*configUpdateJobActionResponse)(nil)
-
-// configUpdateJobActionHandler defines action-related functions
-type configUpdateJobActionHandler struct {
-	logger logr.Logger
-}
-
-func (h *configUpdateJobActionHandler) checkItems(
+func (configUpdateJobActionHandler) checkItems(
 	_ctx context.Context,
-	_jobname, _nodename string,
+	jobName, nodeName string,
+	_spec SpecSerializer,
+) ActionResponse {
+	job := configupdate.Job{Reference: jobName, Node: nodeName}
+	return &baseActionResponse{err: job.Validate()}
+}
+
+func (configUpdateJobActionHandler) startConfigUpdate(
+	_ctx context.Context,
+	jobName, nodeName string,
 	specser SpecSerializer,
 ) ActionResponse {
-	resp := new(configUpdateJobActionResponse)
-	return resp
-}
-
-func (h *configUpdateJobActionHandler) backup(
-	_ctx context.Context,
-	_jobname, _nodename string,
-	_specser SpecSerializer,
-) ActionResponse {
-	resp := new(configUpdateJobActionResponse)
-	cmdStr := execs.NewCommand("keadm backup edge")
-	err := cmdStr.Exec()
-	if err != nil {
-		resp.err = err
-		return resp
-	}
-	return resp
-}
-
-func (h *configUpdateJobActionHandler) updateConfig(
-	_ctx context.Context,
-	_jobname, _nodename string,
-	specser SpecSerializer,
-) ActionResponse {
-	resp := new(configUpdateJobActionResponse)
 	spec, ok := specser.GetSpec().(*operationsv1alpha2.ConfigUpdateJobSpec)
 	if !ok {
-		resp.err = fmt.Errorf("failed to conv spec to ConfigUpdateJobSpec, actual type %T", specser.GetSpec())
-		return resp
+		return &baseActionResponse{err: fmt.Errorf("invalid ConfigUpdateJob spec type %T", specser.GetSpec())}
 	}
-
-	args := buildConfigUpdateArgs(spec.UpdateFields)
-	cmd := exec.Command("keadm", args...)
-	out, err := cmd.CombinedOutput()
+	job := configupdate.Job{Reference: jobName, Node: nodeName}
+	resultPath := job.ResultPath(configupdate.ResultsDir())
+	if _, err := os.Stat(resultPath); err == nil {
+		return &baseActionResponse{interrupt: true}
+	}
+	keadm, err := exec.LookPath("keadm")
 	if err != nil {
-		resp.err = fmt.Errorf("update config failed, err: %w, output: %s", err, out)
-		return resp
+		return &baseActionResponse{err: err}
 	}
-	return resp
+	unit := "kubeedge-config-update-" + job.Key()
+	args := configUpdateServiceArgs(unit, keadm, job, spec)
+	output, err := exec.Command("systemd-run", args...).CombinedOutput()
+	if err != nil {
+		// A duplicate dispatch can arrive while the first service is running
+		// or just after it has persisted its result.
+		state, _ := exec.Command("systemctl", "show", "--property=ActiveState", "--value", unit+".service").Output()
+		switch strings.TrimSpace(string(state)) {
+		case "activating", "active", "deactivating", "reloading":
+			return &baseActionResponse{interrupt: true}
+		}
+		if _, statErr := os.Stat(resultPath); statErr == nil {
+			return &baseActionResponse{interrupt: true}
+		}
+		return &baseActionResponse{err: fmt.Errorf("could not run configuration update service: %w: %s", err, output)}
+	}
+	// The worker owns all further status reports, even if it did not end
+	// up restarting EdgeCore.
+	return &baseActionResponse{interrupt: true}
 }
 
-func (h *configUpdateJobActionHandler) rollback(
-	_ctx context.Context,
-	_jobname, _nodename string,
-	specser SpecSerializer,
-) ActionResponse {
-	resp := new(configUpdateJobActionResponse)
-	cmdStr := execs.NewCommand("keadm rollback edge")
-	resp.err = cmdStr.Exec()
-	return resp
+func configUpdateServiceArgs(unit, keadm string, job configupdate.Job, spec *operationsv1alpha2.ConfigUpdateJobSpec) []string {
+	args := []string{"--quiet", "--wait", "--collect", "--unit=" + unit, "--", keadm}
+	command := buildConfigUpdateArgs(spec.UpdateFields)
+	command = append(command, "--job-reference="+job.Reference, "--job-node="+job.Node)
+	if spec.TimeoutSeconds != nil {
+		command = append(command, "--job-timeout="+strconv.FormatUint(uint64(*spec.TimeoutSeconds), 10))
+	}
+	for _, arg := range command {
+		// systemd-run expands dollar expressions inside ExecStart arguments.
+		args = append(args, strings.ReplaceAll(arg, "$", "$$"))
+	}
+	return args
 }
 
 func (h *configUpdateJobActionHandler) getSpecSerializer(specData []byte) (SpecSerializer, error) {
@@ -132,6 +124,9 @@ func (h *configUpdateJobActionHandler) getSpecSerializer(specData []byte) (SpecS
 }
 
 func (h *configUpdateJobActionHandler) reportActionStatus(jobname, nodename, action string, resp ActionResponse) {
+	if resp.NeedInterrupt() && resp.Error() == nil {
+		return
+	}
 	res := taskmsg.Resource{
 		APIVersion:   operationsv1alpha2.SchemeGroupVersion.String(),
 		ResourceType: operationsv1alpha2.ResourceConfigUpdateJob,

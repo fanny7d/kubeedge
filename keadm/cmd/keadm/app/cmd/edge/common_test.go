@@ -131,43 +131,22 @@ func TestPostPrerun(t *testing.T) {
 }
 
 func TestRelease(t *testing.T) {
-	t.Run("do not release when not occupied", func(t *testing.T) {
-		var released bool
-		executor := baseUpgradeExecutor{}
-
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		patches.ApplyFunc(idempotency.IsOccupied, func() bool {
-			return false
-		})
-		gomonkey.ApplyFunc(idempotency.Release, func() error {
-			released = true
-			return nil
-		})
-
-		executor.release()
-		assert.False(t, released)
+	releases := 0
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(idempotency.Release, func() error {
+		releases++
+		return nil
 	})
 
-	t.Run("do release when occupied", func(t *testing.T) {
-		var released bool
-		executor := baseUpgradeExecutor{}
+	executor := baseUpgradeExecutor{}
+	executor.release()
+	assert.Zero(t, releases)
 
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		patches.ApplyFunc(idempotency.IsOccupied, func() bool {
-			return true
-		})
-		gomonkey.ApplyFunc(idempotency.Release, func() error {
-			released = true
-			return nil
-		})
-
-		executor.release()
-		assert.True(t, released)
-	})
+	executor.occupied = true
+	executor.release()
+	executor.release()
+	assert.Equal(t, 1, releases)
 }
 
 func TestRunPostrunHook(t *testing.T) {

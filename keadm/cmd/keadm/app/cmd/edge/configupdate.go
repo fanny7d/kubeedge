@@ -26,12 +26,16 @@ import (
 
 	"github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
 	"github.com/kubeedge/kubeedge/keadm/cmd/keadm/app/cmd/util"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
+	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
 	upgrdeedge "github.com/kubeedge/kubeedge/pkg/upgrade/edge"
 	"github.com/kubeedge/kubeedge/pkg/util/execs"
 )
 
 func NewEdgeConfigUpdate() *cobra.Command {
 	var opts ConfigUpdateOptions
+	var job configupdate.Job
+	var jobTimeout uint32
 	executor := newConfigUpdateExecutor()
 
 	cmd := &cobra.Command{
@@ -39,6 +43,12 @@ func NewEdgeConfigUpdate() *cobra.Command {
 		Short: "Update EdgeCore Configuration.",
 		Long:  "Update EdgeCore Configuration.",
 		RunE: func(_cmd *cobra.Command, _args []string) error {
+			if job != (configupdate.Job{}) || jobTimeout != 0 {
+				if err := job.Validate(); err != nil {
+					return err
+				}
+				return runConfigUpdateJob(opts, job, nodetask.Timeout(&jobTimeout))
+			}
 			var err error
 			defer func() {
 				// Report the result of the config-update process.
@@ -64,6 +74,12 @@ func NewEdgeConfigUpdate() *cobra.Command {
 		},
 	}
 	AddConfigUpdateFlags(cmd, &opts)
+	cmd.Flags().StringVar(&job.Reference, "job-reference", "", "ConfigUpdateJob name and UID")
+	cmd.Flags().StringVar(&job.Node, "job-node", "", "ConfigUpdateJob target node")
+	cmd.Flags().Uint32Var(&jobTimeout, "job-timeout", 0, "ConfigUpdateJob timeout in seconds")
+	for _, flag := range []string{"job-reference", "job-node", "job-timeout"} {
+		_ = cmd.Flags().MarkHidden(flag)
+	}
 	return cmd
 }
 
@@ -90,27 +106,32 @@ func (executor *configUpdateExecutor) configUpdate(opts ConfigUpdateOptions) err
 	if err != nil {
 		return fmt.Errorf("failed to read configfile %s, err: %v", opts.Config, err)
 	}
-	edgeConfigure := &v1alpha2.EdgeCoreConfig{}
-	err = yaml.Unmarshal(data, edgeConfigure)
+	edgeConfigure, err := parseUpdatedEdgeConfig(data, opts.Sets)
 	if err != nil {
-		return fmt.Errorf("failed to unmarshal configfile %s, err: %v", opts.Config, err)
+		return err
 	}
 
-	err = util.ParseSet(edgeConfigure, opts.Sets)
-	if err != nil {
-		return fmt.Errorf("failed to parse sets value to config file: %v", err)
+	if err := edgeConfigure.WriteTo(opts.Config); err != nil {
+		return fmt.Errorf("failed to write new edgecore config: %w", err)
 	}
+	return restartEdgeCoreForConfigUpdate()
+}
 
-	err = edgeConfigure.WriteTo(opts.Config)
-	if err != nil {
-		return fmt.Errorf("failed to write new edgecore config: %v", err)
+func parseUpdatedEdgeConfig(data []byte, sets string) (*v1alpha2.EdgeCoreConfig, error) {
+	cfg := &v1alpha2.EdgeCoreConfig{}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal configfile: %w", err)
 	}
+	if err := util.ParseSet(cfg, sets); err != nil {
+		return nil, fmt.Errorf("failed to apply configuration settings: %w", err)
+	}
+	return cfg, nil
+}
 
+func restartEdgeCoreForConfigUpdate() error {
 	cmd := execs.NewCommand("sudo systemctl restart edgecore.service")
-	err = cmd.Exec()
-	if err != nil {
-		return fmt.Errorf("failed restart edgecore %v", err)
+	if err := cmd.Exec(); err != nil {
+		return fmt.Errorf("failed to restart edgecore: %w", err)
 	}
-
 	return nil
 }
