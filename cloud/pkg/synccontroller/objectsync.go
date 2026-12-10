@@ -80,7 +80,7 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	}
 
 	if isAccess {
-		nodes, err := serviceAccountAccessNodes(object)
+		nodes, err := serviceAccountAccessNodes(ret)
 		if err != nil {
 			klog.ErrorS(err, "Could not read authorization snapshot membership", "namespace", sync.Namespace, "name", sync.Spec.ObjectName)
 			return
@@ -114,7 +114,7 @@ func (sctl *SyncController) reconcileServiceAccountAccessDeletion(sync *v1alpha1
 	sctl.sendObjectSyncDelete(sync, access.ResourceVersion)
 }
 
-func serviceAccountAccessNodes(object metav1.Object) ([]string, error) {
+func serviceAccountAccessNodes(object runtime.Object) ([]string, error) {
 	switch access := object.(type) {
 	case *policyv1alpha1.ServiceAccountAccess:
 		return access.Status.NodeList, nil
@@ -189,7 +189,8 @@ func buildObjectSyncUpdate(nodeName string, sync *v1alpha1.ObjectSync, obj runti
 	case policyv1alpha1.SchemeGroupVersion.WithKind("ServiceAccountAccess"):
 		// An empty list also means PolicyController has not approved this
 		// target yet. Replay must respect revocation and initial approval.
-		if nodeName == "" || !slices.Contains(serviceAccountAccessNodes(obj), nodeName) {
+		nodes, err := serviceAccountAccessNodes(obj)
+		if err != nil || nodeName == "" || !slices.Contains(nodes, nodeName) {
 			return nil
 		}
 		source = modules.PolicyControllerModuleName
@@ -228,17 +229,6 @@ func deviceNodeName(obj runtime.Object) string {
 		return nodeName
 	}
 	return ""
-}
-
-func serviceAccountAccessNodes(obj runtime.Object) []string {
-	switch access := obj.(type) {
-	case *policyv1alpha1.ServiceAccountAccess:
-		return access.Status.NodeList
-	case *unstructured.Unstructured:
-		nodes, _, _ := unstructured.NestedStringSlice(access.Object, "status", "nodeList")
-		return nodes
-	}
-	return nil
 }
 
 func buildEdgeControllerMessage(nodeName, namespace, resourceType, resourceName, operationType string, obj interface{}) *model.Message {
