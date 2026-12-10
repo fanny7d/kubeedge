@@ -19,6 +19,7 @@ package dispatcher
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -252,25 +253,11 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, msg *beehivemodel.
 		}
 		return
 	}
-	nodeQueue := nodeMessagePool.AckMessageQueue
-	nodeStore := nodeMessagePool.AckMessageStore
-
 	messageKey, err := common.AckMessageKeyFunc(msg)
 	if err != nil {
 		klog.Errorf("fail to get key for message: %s, err: %v", msg.String(), err)
 		return
 	}
-
-	shouldEnqueue := false
-	defer func() {
-		if shouldEnqueue {
-			if err := nodeMessagePool.AddAckMessage(msg); err != nil {
-				klog.Errorf("fail to add message %v nodeStore, err: %v", msg, err)
-				return
-			}
-			nodeQueue.Add(messageKey)
-		}
-	}()
 
 	if isVersionedPolicy && isDeleteMessage(msg) {
 		namespace, _ := messagelayer.GetNamespace(*msg)
@@ -280,39 +267,62 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, msg *beehivemodel.
 			return
 		}
 	}
-	if item, exists, _ := nodeStore.GetByKey(messageKey); isVersionedPolicy && exists {
-		queued := item.(*beehivemodel.Message)
-		if queued.GetResourceVersion() != "" {
-			order := synccontroller.CompareResourceVersion(msg.GetResourceVersion(), queued.GetResourceVersion())
-			shouldEnqueue = order > 0 || (order == 0 && isDeleteMessage(msg) && !isDeleteMessage(queued))
-			return
+	err = nodeMessagePool.EnqueueAckMessage(messageKey, msg, func(current *beehivemodel.Message, completed bool, checkpointVersion string) bool {
+		if isVersionedPolicy && current != nil && current.GetResourceVersion() != "" {
+			order := synccontroller.CompareResourceVersion(msg.GetResourceVersion(), current.GetResourceVersion())
+			if order != 0 {
+				return order > 0
+			}
+			if isDeleteMessage(current) {
+				return false
+			}
+		}
+		if isDeleteMessage(msg) || msg.GetOperation() == beehivemodel.ResponseOperation {
+			return true
+		}
+		if current == nil {
+			return md.shouldEnqueueResource(nodeID, msg)
+		}
+		if isDeleteMessage(current) {
+			return false
+		}
+		switch synccontroller.CompareResourceVersion(msg.GetResourceVersion(), current.GetResourceVersion()) {
+		case -1:
+			return false
+		case 0:
+			return completed && md.shouldReplayCompletedResource(nodeID, messageKey, msg, checkpointVersion)
+		default:
+			return true
+		}
+	})
+	if err != nil {
+		klog.Errorf("fail to add message %v nodeStore, err: %v", msg, err)
+	}
+}
+
+func (md *messageDispatcher) shouldReplayCompletedResource(nodeID, resourceUID string, msg *beehivemodel.Message, checkpointVersion string) bool {
+	if checkpointVersion != "" {
+		ns, _ := messagelayer.GetNamespace(*msg)
+		name := synccontroller.BuildObjectSyncName(nodeID, resourceUID)
+		var checkpoint metav1.Object
+		var err error
+		if ns == models.NullNamespace {
+			checkpoint, err = md.clusterObjectSyncLister.Get(name)
+		} else {
+			checkpoint, err = md.objectSyncLister.ObjectSyncs(ns).Get(name)
+		}
+		if err == nil {
+			// The acknowledgement may already be committed while the informer
+			// still reports the old (behind) ObjectSync snapshot. A replay
+			// request must arrive after that committed checkpoint.
+			observed, observedErr := strconv.ParseUint(checkpoint.GetResourceVersion(), 10, 64)
+			acked, ackedErr := strconv.ParseUint(checkpointVersion, 10, 64)
+			if observedErr == nil && ackedErr == nil && observed <= acked {
+				return false
+			}
 		}
 	}
-
-	// If the message operation is delete, force to sync the resource message
-	// If the message operation is response, force to sync the resource message,
-	// since the edgeCore requests it.
-	if isDeleteMessage(msg) || msg.GetOperation() == beehivemodel.ResponseOperation {
-		shouldEnqueue = true
-		return
-	}
-
-	item, exist, _ := nodeStore.GetByKey(messageKey)
-	if exist {
-		msgInStore := item.(*beehivemodel.Message)
-		if isDeleteMessage(msgInStore) ||
-			synccontroller.CompareResourceVersion(msg.GetResourceVersion(), msgInStore.GetResourceVersion()) <= 0 {
-			// If the message resource version is older than the message in store or the operation
-			// for the message in store is delete, The message will be discarded directly.
-			return
-		}
-		shouldEnqueue = true
-		return
-	}
-
-	// If the message doesn't exist in the store, then compare it with
-	// the version stored in the objectSync or clusterObjectSync.
-	shouldEnqueue = md.shouldEnqueueResource(nodeID, msg)
+	return md.shouldEnqueueResource(nodeID, msg)
 }
 
 func (md *messageDispatcher) shouldEnqueueResource(nodeID string, msg *beehivemodel.Message) bool {

@@ -31,7 +31,6 @@ import (
 // and one that does not. For each type of message, we use the `queue` to
 // mark the order of sending, and use the `store` to store specific messages
 type NodeMessagePool struct {
-	ackStoreMu sync.Mutex
 	// AckMessageStore store message that will send to edge node
 	// and require acknowledgement from edge node.
 	AckMessageStore cache.Store
@@ -44,30 +43,15 @@ type NodeMessagePool struct {
 	// NoAckMessageQueue store message key that will send to edge node
 	// and do not require acknowledgement from edge node.
 	NoAckMessageQueue workqueue.RateLimitingInterface
+
+	ackMu        sync.Mutex
+	completedAck map[string]string
 }
 
 func (nsp *NodeMessagePool) AddAckMessage(message *beehivemodel.Message) error {
-	nsp.ackStoreMu.Lock()
-	defer nsp.ackStoreMu.Unlock()
+	nsp.ackMu.Lock()
+	defer nsp.ackMu.Unlock()
 	return nsp.AckMessageStore.Add(message)
-}
-
-// DeleteAckMessageIfCurrent leaves a newer message for the same object queued.
-func (nsp *NodeMessagePool) DeleteAckMessageIfCurrent(message *beehivemodel.Message) error {
-	key, err := AckMessageKeyFunc(message)
-	if err != nil {
-		return err
-	}
-	nsp.ackStoreMu.Lock()
-	defer nsp.ackStoreMu.Unlock()
-	current, found, err := nsp.AckMessageStore.GetByKey(key)
-	if err != nil || !found {
-		return err
-	}
-	if queued, ok := current.(*beehivemodel.Message); ok && queued.GetID() == message.GetID() {
-		return nsp.AckMessageStore.Delete(message)
-	}
-	return nil
 }
 
 // InitNodeMessagePool init node message pool for node
@@ -77,7 +61,71 @@ func InitNodeMessagePool(nodeID string) *NodeMessagePool {
 		AckMessageQueue:   workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), nodeID),
 		NoAckMessageStore: cache.NewStore(NoAckMessageKeyFunc),
 		NoAckMessageQueue: workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), nodeID),
+		completedAck:      make(map[string]string),
 	}
+}
+
+// EnqueueAckMessage compares and replaces the current message atomically with
+// acknowledgement completion. The checkpoint version is from the last ACK
+// persisted for the current message. It is empty if the write failed.
+func (nsp *NodeMessagePool) EnqueueAckMessage(key string, msg *beehivemodel.Message, accept func(current *beehivemodel.Message, completed bool, checkpointVersion string) bool) error {
+	nsp.ackMu.Lock()
+	defer nsp.ackMu.Unlock()
+
+	item, _, err := nsp.AckMessageStore.GetByKey(key)
+	if err != nil {
+		return err
+	}
+	current, _ := item.(*beehivemodel.Message)
+	checkpointVersion, completed := nsp.completedAck[key]
+	if !accept(current, completed, checkpointVersion) {
+		return nil
+	}
+	if err := nsp.AckMessageStore.Add(msg); err != nil {
+		return err
+	}
+	delete(nsp.completedAck, key)
+	nsp.AckMessageQueue.Add(key)
+	return nil
+}
+
+// CompleteAckMessage marks the exact sent message as completed. An ACK for an
+// older in-flight message must not mark a queued replacement as completed.
+func (nsp *NodeMessagePool) CompleteAckMessage(msg *beehivemodel.Message, checkpointVersion string) error {
+	key, err := AckMessageKeyFunc(msg)
+	if err != nil {
+		return err
+	}
+	nsp.ackMu.Lock()
+	defer nsp.ackMu.Unlock()
+	item, exists, err := nsp.AckMessageStore.GetByKey(key)
+	if err != nil {
+		return err
+	}
+	if exists && item == msg {
+		nsp.completedAck[key] = checkpointVersion
+	}
+	return nil
+}
+
+// DeleteAckMessage removes a completed DELETE only while it is still the
+// current message for that resource.
+func (nsp *NodeMessagePool) DeleteAckMessage(msg *beehivemodel.Message) error {
+	key, err := AckMessageKeyFunc(msg)
+	if err != nil {
+		return err
+	}
+	nsp.ackMu.Lock()
+	defer nsp.ackMu.Unlock()
+	item, exists, err := nsp.AckMessageStore.GetByKey(key)
+	if err != nil {
+		return err
+	}
+	if exists && item == msg {
+		delete(nsp.completedAck, key)
+		return nsp.AckMessageStore.Delete(msg)
+	}
+	return nil
 }
 
 // GetAckMessage get message that requires ack with the key

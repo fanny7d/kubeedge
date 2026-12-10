@@ -127,10 +127,9 @@ func (ns *NodeSession) KeepAliveMessage() {
 
 // ReceiveMessageAck receive the message ack from edge node
 func (ns *NodeSession) ReceiveMessageAck(parentID string) {
-	ackChan, exist := ns.ackMessageCache.Load(parentID)
+	ackChan, exist := ns.ackMessageCache.LoadAndDelete(parentID)
 	if exist {
 		close(ackChan.(chan struct{}))
-		ns.ackMessageCache.Delete(parentID)
 	}
 }
 
@@ -340,10 +339,12 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) error {
 	ackChan := make(chan struct{})
 	ns.ackMessageCache.Store(copyMsg.GetID(), ackChan)
+	defer ns.ackMessageCache.CompareAndDelete(copyMsg.GetID(), ackChan)
 
 	// initialize retry count and timer for sending message
 	retryCount := 0
 	ticker := time.NewTimer(sendRetryInterval)
+	defer ticker.Stop()
 
 	err := ns.connection.WriteMessageAsync(copyMsg)
 	if err != nil {
@@ -353,7 +354,10 @@ func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) 
 	for {
 		select {
 		case <-ackChan:
-			ns.saveSuccessPoint(msg)
+			checkpointVersion := ns.saveSuccessPoint(msg)
+			if err := ns.nodeMessagePool.CompleteAckMessage(msg, checkpointVersion); err != nil {
+				klog.Errorf("failed to mark message %s as acknowledged: %v", msg.GetID(), err)
+			}
 			return nil
 
 		case <-ticker.C:
@@ -372,25 +376,27 @@ func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) 
 	}
 }
 
-func (ns *NodeSession) saveSuccessPoint(msg *beehivemodel.Message) {
+func (ns *NodeSession) saveSuccessPoint(msg *beehivemodel.Message) string {
+	var checkpointVersion string
 	switch {
 	case msg.GetGroup() == deviceconst.GroupTwin:
 		// TODO: save device info
-		return
+		return ""
 
 	case msg.GetGroup() == edgeconst.GroupResource:
 		resourceNamespace, _ := messagelayer.GetNamespace(*msg)
 		if resourceNamespace == models.NullNamespace {
-			ns.saveNonNamespaceResourceSuccess(msg)
+			checkpointVersion = ns.saveNonNamespaceResourceSuccess(msg)
 		} else {
-			ns.saveNamespaceResourceSuccess(msg)
+			checkpointVersion = ns.saveNamespaceResourceSuccess(msg)
 		}
 	}
 
 	klog.V(4).Infof("saveSuccessPoint successfully for message: %s", msg.GetResource())
+	return checkpointVersion
 }
 
-func (ns *NodeSession) saveNamespaceResourceSuccess(msg *beehivemodel.Message) {
+func (ns *NodeSession) saveNamespaceResourceSuccess(msg *beehivemodel.Message) string {
 	resourceNamespace, _ := messagelayer.GetNamespace(*msg)
 	resourceName, _ := messagelayer.GetResourceName(*msg)
 	resourceType, _ := messagelayer.GetResourceType(*msg)
@@ -398,31 +404,34 @@ func (ns *NodeSession) saveNamespaceResourceSuccess(msg *beehivemodel.Message) {
 	resourceUID, err := common.GetMessageUID(*msg)
 	if err != nil {
 		klog.Errorf("failed to get message UID %v, err: %v", msg, err)
-		return
+		return ""
 	}
 
 	objectSyncName := synccontroller.BuildObjectSyncName(ns.nodeID, resourceUID)
 
 	if msg.GetOperation() == beehivemodel.DeleteOperation {
 		ns.deleteSuccessPoint(resourceNamespace, objectSyncName, msg)
-		return
+		return ""
 	}
 
-	if err := ns.saveObjectSyncSuccessPoint(resourceNamespace, objectSyncName, resourceName, resourceType, msg); err != nil {
+	version, err := ns.saveObjectSyncSuccessPoint(resourceNamespace, objectSyncName, resourceName, resourceType, msg)
+	if err != nil {
 		klog.ErrorS(err, "failed to update objectSync",
 			"objectSyncName", objectSyncName,
 			"resourceType", resourceType,
 			"resourceNamespace", resourceNamespace,
 			"resourceName", resourceName)
-		return
+		return ""
 	}
+	return version
 }
 
-func (ns *NodeSession) saveObjectSyncSuccessPoint(resourceNamespace, objectSyncName, resourceName, resourceType string, msg *beehivemodel.Message) error {
+func (ns *NodeSession) saveObjectSyncSuccessPoint(resourceNamespace, objectSyncName, resourceName, resourceType string, msg *beehivemodel.Message) (string, error) {
 	if msg.GetResourceVersion() == "" {
-		return fmt.Errorf("message resourceVersion is empty")
+		return "", fmt.Errorf("message resourceVersion is empty")
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	var checkpointVersion string
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		objectSync, err := ns.reliableClient.
 			ReliablesyncsV1alpha1().
 			ObjectSyncs(resourceNamespace).
@@ -463,20 +472,25 @@ func (ns *NodeSession) saveObjectSyncSuccessPoint(resourceNamespace, objectSyncN
 
 		currentResourceVersion := objectSync.Status.ObjectResourceVersion
 		if currentResourceVersion != "" && synccontroller.CompareResourceVersion(msg.GetResourceVersion(), currentResourceVersion) <= 0 {
+			checkpointVersion = objectSync.GetResourceVersion()
 			return nil
 		}
 
 		objectSync = objectSync.DeepCopy()
 		objectSync.Status.ObjectResourceVersion = msg.GetResourceVersion()
-		_, err = ns.reliableClient.
+		updated, err := ns.reliableClient.
 			ReliablesyncsV1alpha1().
 			ObjectSyncs(resourceNamespace).
 			UpdateStatus(context.Background(), objectSync, metav1.UpdateOptions{})
+		if err == nil {
+			checkpointVersion = updated.GetResourceVersion()
+		}
 		return err
 	})
+	return checkpointVersion, err
 }
 
-func (ns *NodeSession) saveNonNamespaceResourceSuccess(msg *beehivemodel.Message) {
+func (ns *NodeSession) saveNonNamespaceResourceSuccess(msg *beehivemodel.Message) string {
 	resourceNamespace, _ := messagelayer.GetNamespace(*msg)
 	resourceName, _ := messagelayer.GetResourceName(*msg)
 	resourceType, _ := messagelayer.GetResourceType(*msg)
@@ -484,30 +498,33 @@ func (ns *NodeSession) saveNonNamespaceResourceSuccess(msg *beehivemodel.Message
 	resourceUID, err := common.GetMessageUID(*msg)
 	if err != nil {
 		klog.Errorf("failed to get message UID %v, err: %v", msg, err)
-		return
+		return ""
 	}
 
 	clusterObjectSyncName := synccontroller.BuildObjectSyncName(ns.nodeID, resourceUID)
 
 	if msg.GetOperation() == beehivemodel.DeleteOperation {
 		ns.deleteSuccessPoint(resourceNamespace, clusterObjectSyncName, msg)
-		return
+		return ""
 	}
 
-	if err := ns.saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, resourceName, resourceType, msg); err != nil {
+	version, err := ns.saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, resourceName, resourceType, msg)
+	if err != nil {
 		klog.ErrorS(err, "failed to update clusterObjectSync",
 			"objectSyncName", clusterObjectSyncName,
 			"resourceType", resourceType,
 			"resourceName", resourceName)
-		return
+		return ""
 	}
+	return version
 }
 
-func (ns *NodeSession) saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, resourceName, resourceType string, msg *beehivemodel.Message) error {
+func (ns *NodeSession) saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, resourceName, resourceType string, msg *beehivemodel.Message) (string, error) {
 	if msg.GetResourceVersion() == "" {
-		return fmt.Errorf("message resourceVersion is empty")
+		return "", fmt.Errorf("message resourceVersion is empty")
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	var checkpointVersion string
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		clusterObjectSync, err := ns.reliableClient.
 			ReliablesyncsV1alpha1().ClusterObjectSyncs().
 			Get(context.Background(), clusterObjectSyncName, metav1.GetOptions{})
@@ -544,16 +561,21 @@ func (ns *NodeSession) saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, 
 
 		currentResourceVersion := clusterObjectSync.Status.ObjectResourceVersion
 		if currentResourceVersion != "" && synccontroller.CompareResourceVersion(msg.GetResourceVersion(), currentResourceVersion) <= 0 {
+			checkpointVersion = clusterObjectSync.GetResourceVersion()
 			return nil
 		}
 
 		clusterObjectSync = clusterObjectSync.DeepCopy()
 		clusterObjectSync.Status.ObjectResourceVersion = msg.GetResourceVersion()
-		_, err = ns.reliableClient.
+		updated, err := ns.reliableClient.
 			ReliablesyncsV1alpha1().ClusterObjectSyncs().
 			UpdateStatus(context.Background(), clusterObjectSync, metav1.UpdateOptions{})
+		if err == nil {
+			checkpointVersion = updated.GetResourceVersion()
+		}
 		return err
 	})
+	return checkpointVersion, err
 }
 
 func (ns *NodeSession) deleteSuccessPoint(resourceNamespace, objectSyncName string, msg *beehivemodel.Message) {
@@ -579,7 +601,7 @@ func (ns *NodeSession) deleteSuccessPoint(resourceNamespace, objectSyncName stri
 		}
 	}
 
-	if err := ns.nodeMessagePool.DeleteAckMessageIfCurrent(msg); err != nil {
+	if err := ns.nodeMessagePool.DeleteAckMessage(msg); err != nil {
 		klog.Errorf("failed to delete message %v, err: %v", msg, err)
 	}
 }

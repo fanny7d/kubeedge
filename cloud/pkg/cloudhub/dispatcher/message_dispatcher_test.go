@@ -410,6 +410,82 @@ func TestEnqueueAckMessageInitializesExistingObjectSyncAfterCreateRace(t *testin
 	}
 }
 
+func TestEnqueueCompletedAckMessageAfterCheckpointReset(t *testing.T) {
+	for _, scoped := range []bool{true, false} {
+		scope := "cluster"
+		if scoped {
+			scope = "namespace"
+		}
+		t.Run(scope, func(t *testing.T) {
+			namespacedMsg, namespaced := newNamespacedObjectSyncSpecTestData(t, true)
+			clusterMsg, cluster := newClusterObjectSyncSpecTestData(t, true)
+			msg := namespacedMsg
+			if !scoped {
+				msg = clusterMsg
+			}
+			namespaced.Status.ObjectResourceVersion = "0"
+			namespaced.SetResourceVersion("10")
+			cluster.Status.ObjectResourceVersion = "0"
+			cluster.SetResourceVersion("10")
+
+			client, dispatcher := newObjectSyncSpecTestDispatcher(t, namespaced, cluster)
+			pool := common.InitNodeMessagePool(tf.TestNodeID)
+			t.Cleanup(pool.ShutDown)
+			manager := session.NewSessionManager(10)
+			manager.AddSession(session.NewNodeSession(tf.TestNodeID, tf.TestProjectID, nil, tf.KeepaliveInterval, pool, client))
+			dispatcher.SessionManager = manager
+			dispatcher.AddNodeMessagePool(tf.TestNodeID, pool)
+			key, err := common.AckMessageKeyFunc(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.AckMessageStore.Add(msg); err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.CompleteAckMessage(msg, "11"); err != nil {
+				t.Fatal(err)
+			}
+			replay := beehivemodel.NewMessage("").SetResourceVersion(msg.GetResourceVersion()).
+				BuildRouter(msg.GetSource(), msg.GetGroup(), msg.GetResource(), msg.GetOperation()).FillBody(msg.GetContent())
+
+			dispatcher.enqueueAckMessage(tf.TestNodeID, replay)
+			if pool.AckMessageQueue.Len() != 0 {
+				t.Fatal("stale informer checkpoint queued a duplicate")
+			}
+			namespaced.SetResourceVersion("12")
+			namespaced.Status.ObjectResourceVersion = msg.GetResourceVersion()
+			cluster.SetResourceVersion("12")
+			cluster.Status.ObjectResourceVersion = msg.GetResourceVersion()
+			dispatcher.enqueueAckMessage(tf.TestNodeID, replay)
+			if pool.AckMessageQueue.Len() != 0 {
+				t.Fatal("up-to-date checkpoint queued a duplicate")
+			}
+			namespaced.SetResourceVersion("13")
+			namespaced.Status.ObjectResourceVersion = "0"
+			cluster.SetResourceVersion("13")
+			cluster.Status.ObjectResourceVersion = "0"
+			dispatcher.enqueueAckMessage(tf.TestNodeID, replay)
+			if pool.AckMessageQueue.Len() != 1 {
+				t.Fatal("reset checkpoint did not queue the same resource version")
+			}
+			queued, shutdown := pool.AckMessageQueue.Get()
+			if queued != key || shutdown {
+				t.Fatalf("unexpected queue item %v", queued)
+			}
+			pool.AckMessageQueue.Done(queued)
+
+			// While the replay is in flight, a duplicate must not replace it.
+			duplicate := beehivemodel.NewMessage("").SetResourceVersion(msg.GetResourceVersion()).
+				BuildRouter(msg.GetSource(), msg.GetGroup(), msg.GetResource(), msg.GetOperation()).FillBody(msg.GetContent())
+			dispatcher.enqueueAckMessage(tf.TestNodeID, duplicate)
+			current, err := pool.GetAckMessage(key)
+			if err != nil || current != replay || pool.AckMessageQueue.Len() != 0 {
+				t.Fatal("duplicate changed the active replay")
+			}
+		})
+	}
+}
+
 func TestEnqueueAckMessageInitializesExistingClusterObjectSyncAfterCreateRace(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	nmp := common.InitNodeMessagePool(tf.TestNodeID)

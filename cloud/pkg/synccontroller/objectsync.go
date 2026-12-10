@@ -11,10 +11,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
+	devicesv1beta1 "github.com/kubeedge/api/apis/devices/v1beta1"
 	policyv1alpha1 "github.com/kubeedge/api/apis/policy/v1alpha1"
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -89,7 +91,7 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 		}
 	}
 
-	sendEvents(nodeName, sync, resourceType, object.GetResourceVersion(), object)
+	sendEvents(nodeName, sync, object.GetResourceVersion(), ret)
 }
 
 func (sctl *SyncController) reconcileServiceAccountAccessDeletion(sync *v1alpha1.ObjectSync, nodeName string) {
@@ -106,7 +108,7 @@ func (sctl *SyncController) reconcileServiceAccountAccessDeletion(sync *v1alpha1
 		return
 	}
 	if access.DeletionTimestamp == nil && slices.Contains(access.Status.NodeList, nodeName) {
-		sendEvents(nodeName, sync, model.ResourceTypeSaAccess, access.ResourceVersion, access)
+		sendEvents(nodeName, sync, access.ResourceVersion, access)
 		return
 	}
 	sctl.sendObjectSyncDelete(sync, access.ResourceVersion)
@@ -154,8 +156,7 @@ func (sctl *SyncController) sendObjectSyncDelete(sync *v1alpha1.ObjectSync, reso
 	}
 }
 
-func sendEvents(nodeName string, sync *v1alpha1.ObjectSync, resourceType string,
-	objectResourceVersion string, obj interface{}) {
+func sendEvents(nodeName string, sync *v1alpha1.ObjectSync, objectResourceVersion string, obj runtime.Object) {
 	syncedResourceVersion := sync.Status.ObjectResourceVersion
 	if syncedResourceVersion == "" {
 		klog.Warningf("The ObjectResourceVersion is empty in status of objectsync: %s, treat it as 0", sync.Name)
@@ -164,10 +165,80 @@ func sendEvents(nodeName string, sync *v1alpha1.ObjectSync, resourceType string,
 
 	if CompareResourceVersion(objectResourceVersion, syncedResourceVersion) > 0 {
 		// trigger the update event
-		klog.V(4).Infof("The resourceVersion: %s of %s in K8s is greater than in edgenode: %s, send the update event", objectResourceVersion, resourceType, syncedResourceVersion)
-		msg := buildEdgeControllerMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj)
-		beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+		klog.V(4).Infof("The resourceVersion: %s of %s in K8s is greater than in edgenode: %s, send the update event", objectResourceVersion, sync.Spec.ObjectKind, syncedResourceVersion)
+		if msg := buildObjectSyncUpdate(nodeName, sync, obj); msg != nil {
+			beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+		}
 	}
+}
+
+// Replay device and policy updates through the same EdgeCore handlers as their
+// ordinary downstream events. Orphan deletes still use the generic source:
+// their UID can belong to an older object than the one now at that name.
+func buildObjectSyncUpdate(nodeName string, sync *v1alpha1.ObjectSync, obj runtime.Object) *model.Message {
+	gvk := schema.FromAPIVersionAndKind(sync.Spec.ObjectAPIVersion, sync.Spec.ObjectKind)
+	source := modules.EdgeControllerModuleName
+	switch gvk {
+	case devicesv1beta1.SchemeGroupVersion.WithKind("Device"):
+		if nodeName == "" || deviceNodeName(obj) != nodeName {
+			return nil
+		}
+		source = modules.DeviceControllerModuleName
+	case devicesv1beta1.SchemeGroupVersion.WithKind("DeviceModel"):
+		source = modules.DeviceControllerModuleName
+	case policyv1alpha1.SchemeGroupVersion.WithKind("ServiceAccountAccess"):
+		// An empty list also means PolicyController has not approved this
+		// target yet. Replay must respect revocation and initial approval.
+		if nodeName == "" || !slices.Contains(serviceAccountAccessNodes(obj), nodeName) {
+			return nil
+		}
+		source = modules.PolicyControllerModuleName
+	}
+
+	// Typed informer objects can lack TypeMeta. Project it onto a copy, and
+	// omit the fleet membership just as PolicyController does for its updates.
+	cachedGVK := obj.GetObjectKind().GroupVersionKind()
+	if cachedGVK.Kind == "" || cachedGVK.Version == "" || source == modules.PolicyControllerModuleName {
+		obj = obj.DeepCopyObject()
+		obj.GetObjectKind().SetGroupVersionKind(gvk)
+		if source == modules.PolicyControllerModuleName {
+			switch access := obj.(type) {
+			case *policyv1alpha1.ServiceAccountAccess:
+				access.Status.NodeList = nil
+			case *unstructured.Unstructured:
+				unstructured.RemoveNestedField(access.Object, "status", "nodeList")
+			}
+		}
+	}
+
+	resourceType := strings.ToLower(sync.Spec.ObjectKind)
+	msg := buildEdgeControllerMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj)
+	if msg != nil {
+		msg.SetRoute(source, edgectrconst.GroupResource)
+	}
+	return msg
+}
+
+func deviceNodeName(obj runtime.Object) string {
+	switch device := obj.(type) {
+	case *devicesv1beta1.Device:
+		return device.Spec.NodeName
+	case *unstructured.Unstructured:
+		nodeName, _, _ := unstructured.NestedString(device.Object, "spec", "nodeName")
+		return nodeName
+	}
+	return ""
+}
+
+func serviceAccountAccessNodes(obj runtime.Object) []string {
+	switch access := obj.(type) {
+	case *policyv1alpha1.ServiceAccountAccess:
+		return access.Status.NodeList
+	case *unstructured.Unstructured:
+		nodes, _, _ := unstructured.NestedStringSlice(access.Object, "status", "nodeList")
+		return nodes
+	}
+	return nil
 }
 
 func buildEdgeControllerMessage(nodeName, namespace, resourceType, resourceName, operationType string, obj interface{}) *model.Message {

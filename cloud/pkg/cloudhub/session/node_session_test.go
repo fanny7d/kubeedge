@@ -27,6 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
@@ -455,6 +457,77 @@ func TestSaveNonNamespaceResourceSuccessDoesNotMoveClusterObjectSyncStatusBackwa
 	}
 	if got.Status.ObjectResourceVersion != "5" {
 		t.Fatalf("expected clusterObjectSync status to stay at 5, got %q", got.Status.ObjectResourceVersion)
+	}
+}
+
+func TestSyncAckMessageCompletesOnlyTheAcknowledgedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newer      bool
+		writeError bool
+	}{
+		{name: "committed"},
+		{name: "newer message queued during ACK", newer: true},
+		{name: "checkpoint write failure", writeError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := tf.NewTestPodResource(tf.TestPodName, tf.TestPodUID, "7")
+			msg := tf.NewPodMessage(resource, "update")
+			initial := tf.NewObjectSync(resource, "Pod")
+			initial.SetResourceVersion("10")
+			initial.Status.ObjectResourceVersion = "0"
+			client := fake.NewSimpleClientset(initial)
+			client.PrependReactor("update", "objectsyncs", func(a ktesting.Action) (bool, runtime.Object, error) {
+				if a.GetSubresource() != "status" {
+					return false, nil, nil
+				}
+				if tc.writeError {
+					return true, nil, errors.New("temporary API write failure")
+				}
+				object := a.(ktesting.UpdateAction).GetObject().(*v1alpha1.ObjectSync)
+				object.SetResourceVersion("11")
+				return false, nil, nil
+			})
+			pool := common.InitNodeMessagePool(tf.TestNodeID)
+			t.Cleanup(pool.ShutDown)
+			conn := mockcon.NewMockConnection(gomock.NewController(t))
+			ns := NewNodeSession(tf.TestNodeID, tf.TestProjectID, conn, tf.KeepaliveInterval, pool, client)
+			key, err := common.AckMessageKeyFunc(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wanted := msg
+			conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(sent *beehivemodel.Message) error {
+				if tc.newer {
+					wanted = tf.NewPodMessage(tf.NewTestPodResource(tf.TestPodName, tf.TestPodUID, "8"), "update")
+					if err := pool.EnqueueAckMessage(key, wanted, func(*beehivemodel.Message, bool, string) bool { return true }); err != nil {
+						return err
+					}
+				}
+				ns.ReceiveMessageAck(sent.GetID())
+				return nil
+			})
+			enqueueAckMessage(pool, msg)
+			if stopped, err := ns.syncAckMessage(); stopped || err != nil {
+				t.Fatalf("send: stopped=%t err=%v", stopped, err)
+			}
+			err = pool.EnqueueAckMessage(key, msg, func(current *beehivemodel.Message, completed bool, checkpointVersion string) bool {
+				wantVersion := "11"
+				if tc.newer || tc.writeError {
+					wantVersion = ""
+				}
+				if current != wanted || completed != !tc.newer || checkpointVersion != wantVersion {
+					t.Fatalf("current=%p (want %p) completed=%t checkpoint=%q", current, wanted, completed, checkpointVersion)
+				}
+				return false
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.newer && pool.AckMessageQueue.Len() != 1 {
+				t.Fatal("ACK did not preserve the queued replacement")
+			}
+		})
 	}
 }
 
