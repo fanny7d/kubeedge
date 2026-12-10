@@ -131,6 +131,11 @@ func (dao *Upgrade) Delete() error {
 	return NewMetaV2Service().DeleteByKey(row.Key)
 }
 
+// DeleteJob removes only the record owned by the given job reference and node.
+func (dao *Upgrade) DeleteJob(jobname, nodename string) error {
+	return (&MetaV2Service{db: dao.db}).DeleteByKey(dao.key(jobname, nodename))
+}
+
 // onlyOneUpgradeRowByGVR returns the first row of data that query by GVR.
 func onlyOneUpgradeRowByGVR(db *gorm.DB, gvr string) (*models.MetaV2, error) {
 	var row models.MetaV2

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -713,6 +714,68 @@ func (c *Controller) getObjectSyncRepairTargets(ctx context.Context, acc *policy
 	return targets, nil
 }
 
+// prepareRevocations persists a delivery record before the node disappears from
+// the snapshot. SyncController can then replay the deletion on the session owner.
+func (c *Controller) prepareRevocations(ctx context.Context, acc *policyv1alpha1.ServiceAccountAccess, nodes []string) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	if acc.UID == "" {
+		return fmt.Errorf("serviceaccountaccess %s/%s has an empty UID", acc.Namespace, acc.Name)
+	}
+	var revision uint64
+	if acc.ResourceVersion != "" {
+		var err error
+		revision, err = strconv.ParseUint(acc.ResourceVersion, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid ServiceAccountAccess resourceVersion: %w", err)
+		}
+	}
+	spec := reliablesyncsv1alpha1.ObjectSyncSpec{
+		ObjectAPIVersion: policyv1alpha1.SchemeGroupVersion.String(),
+		ObjectKind:       serviceAccountAccessKind,
+		ObjectName:       acc.Name,
+	}
+	reader := c.Reader
+	if reader == nil {
+		reader = c.Client
+	}
+	for _, node := range nodes {
+		key := client.ObjectKey{Namespace: acc.Namespace, Name: synccontroller.BuildObjectSyncName(node, string(acc.UID))}
+		record := &reliablesyncsv1alpha1.ObjectSync{}
+		err := reader.Get(ctx, key, record)
+		missing := apierrors.IsNotFound(err)
+		if missing {
+			record = &reliablesyncsv1alpha1.ObjectSync{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+			}
+		} else if err != nil {
+			return fmt.Errorf("get revocation ObjectSync %s: %w", key, err)
+		} else if record.DeletionTimestamp != nil {
+			return fmt.Errorf("revocation ObjectSync %s is being deleted", key)
+		}
+		changed := record.Spec != spec
+		record.Spec = spec
+		existing, parseErr := strconv.ParseUint(record.Annotations[synccontroller.ServiceAccountAccessRevocationRevision], 10, 64)
+		if revision != 0 && (parseErr != nil || existing < revision) {
+			if record.Annotations == nil {
+				record.Annotations = make(map[string]string)
+			}
+			record.Annotations[synccontroller.ServiceAccountAccessRevocationRevision] = acc.ResourceVersion
+			changed = true
+		}
+		if missing {
+			err = c.Client.Create(ctx, record)
+		} else if changed {
+			err = c.Client.Update(ctx, record)
+		}
+		if err != nil {
+			return fmt.Errorf("prepare revocation ObjectSync %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
 func intersectSlice(old, new []string) []string {
 	var intersect = []string{}
 	var oldMap = make(map[string]bool)
@@ -769,6 +832,9 @@ func (c *Controller) syncRules(ctx context.Context, acc *policyv1alpha1.ServiceA
 	if (err != nil && apierrors.IsNotFound(err)) || (err == nil && newSA.DeletionTimestamp != nil) {
 		klog.V(4).Infof("serviceaccount %s/%s is removed and delete the policy resource", acc.Namespace, acc.Spec.ServiceAccount.Name)
 		copyObj := acc.DeepCopy()
+		if err := c.prepareRevocations(ctx, copyObj, copyObj.Status.NodeList); err != nil {
+			return controllerruntime.Result{}, err
+		}
 		if err := c.Client.Delete(ctx, copyObj); err != nil {
 			klog.Errorf("failed to delete serviceaccountaccess %s/%s, %v", copyObj.Namespace, copyObj.Name, err)
 			return controllerruntime.Result{}, err
@@ -797,18 +863,17 @@ func (c *Controller) syncRules(ctx context.Context, acc *policyv1alpha1.ServiceA
 		return controllerruntime.Result{}, nil
 	}
 	deleteNodes := subtractSlice(nodes, acc.Status.NodeList)
-	if len(deleteNodes) != 0 {
-		// no nodes in the current acc status, delete the acc
-		if len(nodes) == 0 {
-			if err = c.Client.Delete(ctx, acc); err != nil {
-				klog.Errorf("failed to delete serviceaccountaccess %s/%s, %v", acc.Namespace, acc.Name, err)
-				return controllerruntime.Result{}, err
-			}
-			klog.V(4).Infof("delete serviceaccountaccess %s/%s", acc.Namespace, acc.Name)
-			c.send2Edge(acc, deleteNodes, model.DeleteOperation)
-			return controllerruntime.Result{}, nil
+	if err := c.prepareRevocations(ctx, acc, deleteNodes); err != nil {
+		return controllerruntime.Result{}, err
+	}
+	if len(nodes) == 0 {
+		if err = c.Client.Delete(ctx, acc); err != nil {
+			klog.Errorf("failed to delete serviceaccountaccess %s/%s, %v", acc.Namespace, acc.Name, err)
+			return controllerruntime.Result{}, err
 		}
+		klog.V(4).Infof("delete serviceaccountaccess %s/%s", acc.Namespace, acc.Name)
 		c.send2Edge(acc, deleteNodes, model.DeleteOperation)
+		return controllerruntime.Result{}, nil
 	}
 	sort.Slice(currentAcc.Spec.AccessRoleBinding, func(i, j int) bool {
 		return currentAcc.Spec.AccessRoleBinding[i].RoleBinding.Name < currentAcc.Spec.AccessRoleBinding[j].RoleBinding.Name
@@ -835,6 +900,9 @@ func (c *Controller) syncRules(ctx context.Context, acc *policyv1alpha1.ServiceA
 				return controllerruntime.Result{}, err
 			}
 		}
+		if len(deleteNodes) != 0 {
+			c.send2Edge(acc, deleteNodes, model.DeleteOperation)
+		}
 		c.send2Edge(acc, nodes, model.UpdateOperation)
 	} else {
 		addNodes := subtractSlice(acc.Status.NodeList, nodes)
@@ -846,6 +914,9 @@ func (c *Controller) syncRules(ctx context.Context, acc *policyv1alpha1.ServiceA
 				klog.Errorf("failed to update serviceaccountaccess status %s/%s, %v", acc.Namespace, acc.Name, err)
 				return controllerruntime.Result{}, err
 			}
+		}
+		if len(deleteNodes) != 0 {
+			c.send2Edge(acc, deleteNodes, model.DeleteOperation)
 		}
 		if len(addNodes) != 0 {
 			c.send2Edge(acc, addNodes, model.InsertOperation)
@@ -1010,6 +1081,10 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 			continue
 		}
 		rules, err := c.GetRoleReferenceRules(ctx, crb.RoleRef, "")
+		if apierrors.IsNotFound(err) {
+			// A binding to a deleted role grants no permissions.
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to get rules for clusterrolebinding %s: %w", crb.Name, err)
 		}
@@ -1031,6 +1106,9 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 				continue
 			}
 			rules, err := c.GetRoleReferenceRules(ctx, roleBinding.RoleRef, namespace)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			if err != nil {
 				return fmt.Errorf("failed to get rules for rolebinding %s/%s: %w", namespace, roleBinding.Name, err)
 			}

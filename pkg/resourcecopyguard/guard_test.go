@@ -51,7 +51,34 @@ func TestResourceCopyGuard(t *testing.T) {
 }
 
 func TestCreateRejectsUnsafeUID(t *testing.T) {
-	if _, err := Create(t.TempDir(), "../escape"); err == nil {
-		t.Fatal("Create() accepted an unsafe sandbox UID")
+	root := t.TempDir()
+	for _, uid := range []string{"", ".", "..", "../escape", "parent/child", `parent\child`} {
+		if _, err := Create(root, uid); err == nil {
+			t.Errorf("Create() accepted %q", uid)
+		}
+		if IsActive(root, copyPodName, copyNamespace, uid, time.Now()) {
+			t.Errorf("IsActive() accepted %q", uid)
+		}
+	}
+}
+
+func TestResourceCopyGuardRejectsLinkedStateDirectory(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "copy-id")); err != nil {
+		t.Skipf("cannot create directory symlink: %v", err)
+	}
+	if _, err := Create(root, "copy-id"); err == nil {
+		t.Fatal("Create() followed a linked state directory")
+	}
+	marker := filepath.Join(outside, activeFile)
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if IsActive(root, copyPodName, copyNamespace, "copy-id", time.Now().Add(maxAge+time.Minute)) {
+		t.Fatal("IsActive() accepted a linked state directory")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cleanup modified the target of the link: %v", err)
 	}
 }

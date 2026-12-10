@@ -50,6 +50,14 @@ func ReportUpgradeStatus(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to get upgrade record, err: %v", err)
 	}
+	if !info.MatchesJob(jobname) {
+		logger.Info("discard upgrade report for a different job",
+			"reportJob", info.JobReference, "currentJob", jobname)
+		if err := upgradeedge.RemoveJSONReporterInfo(); err != nil {
+			return fmt.Errorf("failed to remove stale upgrade report: %w", err)
+		}
+		return nil
+	}
 	if jobname == "" || nodename == "" {
 		// Standalone keadm backup/upgrade/rollback commands also write the JSON
 		// reporter file, but intentionally have no NodeUpgradeJob record. Treat
@@ -108,8 +116,7 @@ func ReportUpgradeStatus(ctx context.Context) error {
 		// Remove the upgrade status record when the final action is completed.
 		// - The upgrade command is successful;
 		// - The rollback command is finished;
-		upgradeDao := dbclient.NewUpgrade()
-		if err := upgradeDao.Delete(); err != nil {
+		if err := upgrede.DeleteJob(jobname, nodename); err != nil {
 			logger.Error(err, "failed to delete upgrade record")
 		}
 	}

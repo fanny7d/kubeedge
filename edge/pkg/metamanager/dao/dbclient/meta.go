@@ -18,6 +18,7 @@ package dbclient
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -58,6 +59,27 @@ func IsNonUniqueNameError(err error) bool {
 // DeleteMetaByKey deletes meta by key
 func (s *MetaService) DeleteMetaByKey(key string) error {
 	return s.db.Where("key = ?", key).Delete(&models.Meta{}).Error
+}
+
+// DeleteServiceAccountAccess only removes the intended authorization snapshot.
+func (s *MetaService) DeleteServiceAccountAccess(key, uid, resourceVersion string) error {
+	if uid == "" {
+		return fmt.Errorf("ServiceAccountAccess deletion is missing its object UID")
+	}
+	query := s.db.Where("key = ? AND json_extract(value, '$.metadata.uid') = ?", key, uid)
+	if resourceVersion != "" {
+		rv, err := strconv.ParseUint(resourceVersion, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid ServiceAccountAccess resourceVersion: %w", err)
+		}
+		version := strconv.FormatUint(rv, 10)
+		// Resource versions are decimal uint64 values, including values beyond
+		// SQLite's signed INTEGER range. Compare by length, then lexically.
+		current := "COALESCE(CAST(json_extract(value, '$.metadata.resourceVersion') AS TEXT), '')"
+		query = query.Where("(length("+current+") < ? OR (length("+current+") = ? AND "+current+" <= ?))",
+			len(version), len(version), version)
+	}
+	return query.Delete(&models.Meta{}).Error
 }
 
 // DeleteMetaByKeyAndPodUID deletes meta by key and podUID from value field

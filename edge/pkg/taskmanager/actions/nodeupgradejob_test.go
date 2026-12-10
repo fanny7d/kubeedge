@@ -77,13 +77,15 @@ func TestNodeUpgradeJobPostRun(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyMethodFunc(reflect.TypeOf((*dbclient.Upgrade)(nil)), "Delete",
-		func() error {
+	patches.ApplyMethodFunc(reflect.TypeOf((*dbclient.Upgrade)(nil)), "DeleteJob",
+		func(jobname, nodename string) error {
+			assert.Equal(t, "upgrade-job~current-uid", jobname)
+			assert.Equal(t, "node1", nodename)
 			deleteUpgradeSpecCalled = true
 			return nil
 		})
 
-	err := h.postRun(ctx, "", "", "", specser)
+	err := h.postRun(ctx, "upgrade-job~current-uid", "node1", "", specser)
 	require.NoError(t, err)
 	assert.True(t, deleteUpgradeSpecCalled)
 }

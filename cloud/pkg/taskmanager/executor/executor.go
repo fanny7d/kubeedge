@@ -22,176 +22,275 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 	"github.com/kubeedge/kubeedge/pkg/util/slices"
 )
 
 var (
-	// nodeTaskExecutors is the map of node task executors.
-	// The running executor will be in the map until it is
-	// removed from the map after execution is completed.
-	nodeTaskExecutors sync.Map
-
+	nodeTaskExecutors    sync.Map
 	ErrExecutorNotExists = errors.New("executor not exists")
 )
 
-// executorsKey returns the key of the node task executor.
-// The key consists of the {resource_type}/{job_name}.
-func executorsKey(resourceType, jobName string) string {
-	return strings.Join([]string{resourceType, jobName}, "/")
+func executorsKey(resourceType, jobReference string) string {
+	return strings.Join([]string{resourceType, jobReference}, "/")
 }
 
-// NewNodeTaskExecutor create an executor and add to nodeTaskExecutors.
-// If one already exists in nodeTaskExecutors, use it.
-func NewNodeTaskExecutor(ctx context.Context, job wrap.NodeJob, updateFun UpdateNodeTaskStatus,
+type UpdateNodeTaskStatus func(ctx context.Context, job wrap.NodeJob, task wrap.NodeJobTask) error
+type SendNodeTask func(nodeName string, message model.Message) error
+
+// NewNodeTaskExecutor registers one executor per Kubernetes job, even when names are reused.
+func NewNodeTaskExecutor(ctx context.Context, job wrap.NodeJob, updateStatus UpdateNodeTaskStatus, send SendNodeTask,
 ) (*NodeTaskExecutor, bool, error) {
 	logger := klog.FromContext(ctx).WithName("executor").
 		WithValues("jobname", job.Name(), "jobtype", job.ResourceType())
+	runContext, cancel := context.WithCancel(ctx)
+	candidate := &NodeTaskExecutor{
+		job:          job,
+		ctx:          runContext,
+		cancel:       cancel,
+		pool:         NewPool(job.Concurrency()),
+		send:         send,
+		updateStatus: updateStatus,
+		logger:       logger,
+		active:       make(map[string]*runningNodeTask),
+		timeout:      job.Timeout(),
+	}
 
-	key := executorsKey(job.ResourceType(), job.Name())
-
-	actual, loaded := nodeTaskExecutors.LoadOrStore(key, &NodeTaskExecutor{
-		job:                  job,
-		pool:                 NewPool(job.Concurrency()),
-		messageLayer:         messagelayer.TaskManagerMessageLayer(),
-		UpdateNodeTaskStatus: updateFun,
-		logger:               logger,
-	})
+	actual, loaded := nodeTaskExecutors.LoadOrStore(candidate.key(), candidate)
+	if loaded {
+		cancel()
+	}
 	executor, ok := actual.(*NodeTaskExecutor)
 	if !ok {
-		return nil, false,
-			fmt.Errorf("failed to convert %s executor to NodeTaskExecutor, actual %T",
-				key, executor)
+		return nil, false, fmt.Errorf("invalid executor for %s: %T", candidate.key(), actual)
 	}
 	return executor, loaded, nil
 }
 
-// GetExecutor returns the found executors from the nodeTaskExecutors,
-// found by resource type and job name.
-func GetExecutor(resourceType, jobName string) (*NodeTaskExecutor, error) {
-	key := executorsKey(resourceType, jobName)
+// GetExecutor looks up the executor by the job reference used in downstream and upstream messages.
+func GetExecutor(resourceType, jobReference string) (*NodeTaskExecutor, error) {
+	key := executorsKey(resourceType, jobReference)
 	actual, loaded := nodeTaskExecutors.Load(key)
 	if !loaded {
 		return nil, ErrExecutorNotExists
 	}
 	executor, ok := actual.(*NodeTaskExecutor)
 	if !ok {
-		return nil, fmt.Errorf("failed to convert %s executor to NodeTaskExecutor, actual %T",
-			key, executor)
+		return nil, fmt.Errorf("invalid executor for %s: %T", key, actual)
 	}
 	return executor, nil
 }
 
-// RemoveExecutor removes the executor from the nodeTaskExecutors,
-// found by resource type and job name.
-func RemoveExecutor(resourceType, jobName string) {
-	nodeTaskExecutors.Delete(executorsKey(resourceType, jobName))
-}
-
 type NodeTaskExecutor struct {
-	// job is the node job to be executed.
-	job wrap.NodeJob
-	// pool is the pool of concurrent resources.
-	pool *Pool
-	// interrupted indicates whether the executor is interrupted.
-	interrupted atomic.Bool
-	// messageLayer defines the message layer used to send edge nodes.
-	messageLayer messagelayer.MessageLayer
-	// UpdateNodeTaskStatus defines a function to update the status of the node task.
-	UpdateNodeTaskStatus UpdateNodeTaskStatus
-	// logger is the logger for the executor.
-	logger logr.Logger
-	// wg is the wait group for the executor. Used to wait for all node tasks to complete
-	// before deleting the executor.
-	wg sync.WaitGroup
+	job          wrap.NodeJob
+	ctx          context.Context
+	cancel       context.CancelFunc
+	pool         *Pool
+	send         SendNodeTask
+	updateStatus UpdateNodeTaskStatus
+	logger       logr.Logger
+	timeout      time.Duration
+
+	mu     sync.Mutex
+	active map[string]*runningNodeTask
 }
 
-type UpdateNodeTaskStatus func(ctx context.Context, job wrap.NodeJob, task wrap.NodeJobTask)
+type runningNodeTask struct {
+	done       chan struct{}
+	progress   chan struct{}
+	deadline   time.Time
+	lastAction string
+}
 
-// Execute executes the node tasks. It uses a pool to control the number of concurrent executions of node tasks.
-// The connectedNodes arg indicates the edge nodes that the current CloudCore is connected to. Only these nodes
-// will execute tasks.
+func (executor *NodeTaskExecutor) key() string {
+	return executorsKey(executor.job.ResourceType(), taskmsg.JobReference(executor.job.Name(), executor.job.UID()))
+}
+
+// Execute runs tasks for nodes owned by this CloudCore replica.
 func (executor *NodeTaskExecutor) Execute(ctx context.Context, connectedNodes []string) {
-	// All node tasks of the node job have been executed, delete the executor.
-	defer RemoveExecutor(executor.job.ResourceType(), executor.job.Name())
+	defer nodeTaskExecutors.CompareAndDelete(executor.key(), executor)
+	defer executor.cancel()
+	stop := context.AfterFunc(ctx, executor.cancel)
+	defer stop()
 
-	tasks := executor.job.Tasks()
-	for i := range tasks {
-		if executor.interrupted.Load() {
+	var workers sync.WaitGroup
+	for _, task := range executor.job.Tasks() {
+		// Another CloudCore replica may own the node session.
+		if !task.CanExecute() || !slices.In(connectedNodes, task.NodeName()) {
+			continue
+		}
+		if !executor.pool.Acquire(executor.ctx) {
+			break
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer executor.pool.Release()
+			executor.runTask(task)
+		}()
+	}
+	workers.Wait()
+}
+
+func (executor *NodeTaskExecutor) runTask(task wrap.NodeJobTask) {
+	if executor.ctx.Err() != nil {
+		return
+	}
+
+	// Persist the claim before sending, so a fast report can never precede it.
+	if err := executor.setPhase(task, operationsv1alpha2.NodeTaskPhaseInProgress, ""); err != nil {
+		executor.logger.V(2).Info("could not start node task", "node", task.NodeName(), "error", err.Error())
+		return
+	}
+	if executor.ctx.Err() != nil {
+		executor.releaseClaim(task)
+		return
+	}
+
+	run := &runningNodeTask{
+		done:     make(chan struct{}),
+		progress: make(chan struct{}, 1),
+		deadline: time.Now().Add(executor.timeout),
+	}
+	name := task.NodeName()
+	executor.mu.Lock()
+	executor.active[name] = run
+	executor.mu.Unlock()
+	defer func() {
+		executor.mu.Lock()
+		if executor.active[name] == run {
+			delete(executor.active, name)
+		}
+		executor.mu.Unlock()
+	}()
+
+	if err := executor.sendTask(task); err != nil {
+		switch {
+		case errors.Is(err, nodetask.ErrNoLocalSession):
+			executor.releaseClaim(task)
+			return
+		case errors.Is(err, nodetask.ErrDeliveryUncertain):
+			executor.logger.Error(err, "waiting for a report after an uncertain send", "node", name)
+		default:
+			executor.reportFailure(task, operationsv1alpha2.NodeTaskPhaseFailure, err.Error())
 			return
 		}
-		task := tasks[i]
-		if !task.CanExecute() {
-			executor.logger.Info("the node does not meet the execution conditions, skip it",
-				"nodename", task.NodeName())
-			continue
-		}
-		// Every CloudCore replica watches the same node job, but an edge node has
-		// a session with only one replica. A replica that does not own the session
-		// must leave the task pending for the owning replica instead of marking the
-		// shared task status as failed.
-		if !slices.In(connectedNodes, task.NodeName()) {
-			executor.logger.V(2).Info("the node is managed by another CloudCore instance, skip it",
-				"nodename", task.NodeName())
-			continue
-		}
-
-		executor.logger.V(2).Info("acquire a pool item ...")
-		executor.pool.Acquire()
-		executor.logger.V(2).Info("do node action", "nodename", task.NodeName())
-		executor.wg.Add(1)
-
-		if err := executor.executeTask(ctx, task); err != nil {
-			task.SetPhase(operationsv1alpha2.NodeTaskPhaseFailure, err.Error())
-			executor.FinishTask()
-		} else {
-			if task.Phase() != operationsv1alpha2.NodeTaskPhaseInProgress {
-				task.SetPhase(operationsv1alpha2.NodeTaskPhaseInProgress)
-			}
-		}
-		executor.UpdateNodeTaskStatus(ctx, executor.job, task)
 	}
-	executor.wg.Wait()
+	executor.waitForReport(task, run)
 }
 
-// executeTask executes the node task. It sends a message to the edge node to execute the task.
-func (executor *NodeTaskExecutor) executeTask(_ctx context.Context, task wrap.NodeJobTask) error {
-	msgres := taskmsg.Resource{
-		APIVersion:   operationsv1alpha2.SchemeGroupVersion.String(),
-		ResourceType: executor.job.ResourceType(),
-		JobName:      executor.job.Name(),
-		NodeName:     task.NodeName(),
-	}
+func (executor *NodeTaskExecutor) sendTask(task wrap.NodeJobTask) error {
 	action, err := task.Action()
 	if err != nil {
-		return fmt.Errorf("failed to get node task action, err: %v", err)
+		return fmt.Errorf("failed to get node task action: %w", err)
 	}
-	msg := messagelayer.BuildNodeTaskRouter(msgres, action.Name).
-		FillBody(executor.job.Spec())
-	if err := executor.messageLayer.Send(*msg); err != nil {
-		return fmt.Errorf("failed to send message to edge, err: %v", err)
+	resource := taskmsg.Resource{
+		APIVersion:   operationsv1alpha2.SchemeGroupVersion.String(),
+		ResourceType: executor.job.ResourceType(),
+		JobName:      taskmsg.JobReference(executor.job.Name(), executor.job.UID()),
+		NodeName:     task.NodeName(),
+	}
+	msg := messagelayer.BuildNodeTaskRouter(resource, action.Name).FillBody(executor.job.Spec())
+	if err := executor.send(task.NodeName(), *msg); err != nil {
+		return fmt.Errorf("failed to send message to edge: %w", err)
 	}
 	return nil
 }
 
-// FinishTask when a node task has been completed, this function needs to be executed.
-// Whether the node task is completed is sensed in the upstream.
-func (executor *NodeTaskExecutor) FinishTask() {
-	executor.logger.V(2).Info("release a pool item")
-	executor.pool.Release()
-	executor.wg.Done()
+func (executor *NodeTaskExecutor) releaseClaim(task wrap.NodeJobTask) {
+	task.SetPhase(operationsv1alpha2.NodeTaskPhasePending, "")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(executor.ctx), min(executor.timeout, 5*time.Second))
+	defer cancel()
+	if err := executor.updateStatus(ctx, executor.job, task); err != nil {
+		executor.logger.Error(err, "could not release an undelivered node task", "node", task.NodeName())
+	}
 }
 
-// Interrupt interrupts the executor
+func (executor *NodeTaskExecutor) waitForReport(task wrap.NodeJobTask, run *runningNodeTask) {
+	name := task.NodeName()
+	executor.mu.Lock()
+	timeout := time.Until(run.deadline)
+	executor.mu.Unlock()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-executor.ctx.Done():
+			return
+		case <-run.done:
+			return
+		case <-run.progress:
+		case <-timer.C:
+		}
+
+		executor.mu.Lock()
+		if executor.active[name] != run {
+			executor.mu.Unlock()
+			return
+		}
+		timeout = time.Until(run.deadline)
+		if timeout <= 0 {
+			delete(executor.active, name)
+		}
+		executor.mu.Unlock()
+
+		if timeout <= 0 {
+			executor.reportFailure(task, operationsv1alpha2.NodeTaskPhaseUnknown, nodetask.TimeoutReason)
+			return
+		}
+		timer.Reset(timeout)
+	}
+}
+
+func (executor *NodeTaskExecutor) setPhase(task wrap.NodeJobTask, phase operationsv1alpha2.NodeTaskPhase, reason string) error {
+	task.SetPhase(phase, reason)
+	ctx, cancel := context.WithTimeout(executor.ctx, executor.timeout)
+	defer cancel()
+	return executor.updateStatus(ctx, executor.job, task)
+}
+
+func (executor *NodeTaskExecutor) reportFailure(task wrap.NodeJobTask, phase operationsv1alpha2.NodeTaskPhase, reason string) {
+	if err := executor.setPhase(task, phase, reason); err != nil {
+		executor.logger.Error(err, "could not record node task failure", "node", task.NodeName(), "reason", reason)
+	}
+}
+
+// ReportTask refreshes the deadline on a new action or completes an active node once.
+func (executor *NodeTaskExecutor) ReportTask(nodeName, action string, final bool) {
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	run := executor.active[nodeName]
+	if run == nil {
+		return
+	}
+	if final {
+		delete(executor.active, nodeName)
+		close(run.done)
+		return
+	}
+	if run.lastAction != action {
+		run.lastAction = action
+		run.deadline = time.Now().Add(executor.timeout)
+		select {
+		case run.progress <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Interrupt cancels the queue and active waits and only removes this executor.
 func (executor *NodeTaskExecutor) Interrupt() {
-	executor.logger.V(2).Info("interrupt the executor")
-	executor.interrupted.Store(true)
+	executor.cancel()
+	nodeTaskExecutors.CompareAndDelete(executor.key(), executor)
 }

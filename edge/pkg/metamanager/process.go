@@ -3,11 +3,13 @@ package metamanager
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -151,6 +153,21 @@ func (m *metaManager) handleMessage(message *model.Message) error {
 			return fmt.Errorf("insert or update meta failed, %s", err)
 		}
 	case model.DeleteOperation:
+		if resType == model.ResourceTypeSaAccess {
+			content, err := message.GetContentData()
+			if err != nil {
+				return err
+			}
+			var snapshot metav1.PartialObjectMetadata
+			if err := json.Unmarshal(content, &snapshot); err != nil {
+				return fmt.Errorf("decode ServiceAccountAccess deletion metadata: %w", err)
+			}
+			version := message.GetResourceVersion()
+			if version == "" {
+				version = snapshot.ResourceVersion
+			}
+			return m.metaService.DeleteServiceAccountAccess(resKey, string(snapshot.UID), version)
+		}
 		if resType == model.ResourceTypePod {
 			err := processDeletePodDB(*message, m.metaService)
 			if err != nil {
@@ -409,12 +426,55 @@ func (m *metaManager) processRemote(message model.Message) {
 			klog.V(4).Infof("process remote objResp: %+v", mapContent["Object"])
 			respDB.Content = mapContent["Object"]
 		}
-		if err := m.handleMessage(&respDB); err != nil {
+		if err := m.cacheRemoteResponse(&message, &respDB); err != nil {
 			feedbackError(err, message)
 			return
 		}
 		feedbackResponse(&message, originalID, &resp)
 	}()
+}
+
+func (m *metaManager) cacheRemoteResponse(request, response *model.Message) error {
+	requestKey, requestType, _ := parseResource(request)
+	if requestType != model.ResourceTypeServiceAccountToken {
+		return m.handleMessage(response)
+	}
+	responseKey, responseType, _ := parseResource(response)
+	if responseType != requestType || response.GetResource() != request.GetResource() {
+		return fmt.Errorf("invalid ServiceAccount token response resource")
+	}
+	requestData, err := request.GetContentData()
+	if err != nil {
+		return err
+	}
+	responseData, err := response.GetContentData()
+	if err != nil {
+		return err
+	}
+	var requested, issued authenticationv1.TokenRequest
+	if err := json.Unmarshal(requestData, &requested); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(responseData, &issued); err != nil {
+		return err
+	}
+	if len(issued.Spec.Audiences) == 0 || issued.Status.Token == "" {
+		return nil
+	}
+	// Retain the actual response under its own key, and remember which token
+	// the Cloud API server issued for the original request. The response
+	// remains intact, so refresh logic sees the actual expiration.
+	entry := &models.Meta{Key: responseKey, Type: responseType, Value: string(responseData)}
+	if err := m.metaService.InsertOrUpdate(entry); err != nil {
+		return err
+	}
+	if requestKey == responseKey ||
+		!reflect.DeepEqual(requested.Spec.BoundObjectRef, issued.Spec.BoundObjectRef) ||
+		(len(requested.Spec.Audiences) > 0 && !reflect.DeepEqual(requested.Spec.Audiences, issued.Spec.Audiences)) {
+		return nil
+	}
+	entry.Key = requestKey
+	return m.metaService.InsertOrUpdate(entry)
 }
 
 func isObjectResp(data map[string]interface{}) bool {

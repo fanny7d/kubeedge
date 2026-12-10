@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -53,6 +54,53 @@ type roleGetErrorReader struct {
 	err error
 }
 
+func TestVisitRulesForSkipsBindingsToDeletedRoles(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "apps"
+	scheme := runtime.NewScheme()
+	if err := rbacv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	subjects := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: namespace, Name: "agent"}}
+	rules := []rbacv1.PolicyRule{{APIGroups: []string{""}, Verbs: []string{"get"}, Resources: []string{"pods"}}}
+	var objects []client.Object
+	for _, name := range []string{"removed", "retained"} {
+		objects = append(objects,
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Rules: rules},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: rules},
+			&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+				Subjects:   subjects,
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+			},
+			&rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Subjects:   subjects,
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
+			},
+		)
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	for _, role := range objects[:2] {
+		if err := reader.Delete(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	controller := &Controller{Reader: reader}
+	snapshot := &policyv1alpha1.ServiceAccountAccess{}
+	if err := controller.VisitRulesFor(ctx, &user.DefaultInfo{Name: "system:serviceaccount:apps:agent"}, namespace, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if scoped := snapshot.Spec.AccessRoleBinding; len(scoped) != 1 || scoped[0].RoleBinding.Name != "retained" {
+		t.Fatalf("namespace rule snapshot = %+v", scoped)
+	}
+	if cluster := snapshot.Spec.AccessClusterRoleBinding; len(cluster) != 1 || cluster[0].ClusterRoleBinding.Name != "retained" {
+		t.Fatalf("cluster rule snapshot = %+v", cluster)
+	}
+}
+
 func (r roleGetErrorReader) Get(ctx context.Context, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
 	switch object.(type) {
 	case *rbacv1.Role, *rbacv1.ClusterRole:
@@ -64,6 +112,69 @@ func (r roleGetErrorReader) Get(ctx context.Context, key client.ObjectKey, objec
 
 type recordingMessageLayer struct {
 	messages []model.Message
+}
+
+type revocationWriteErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c revocationWriteErrorClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*reliablesyncsv1alpha1.ObjectSync); ok {
+		return c.err
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func TestRevocationDeliveryRecordPrecedesMembershipUpdate(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	require.NoError(t, rbacv1.AddToScheme(scheme))
+	require.NoError(t, policyv1alpha1.AddToScheme(scheme))
+	require.NoError(t, reliablesyncsv1alpha1.AddToScheme(scheme))
+
+	const namespace = "apps"
+	account := &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: namespace, UID: "sa-uid"}}
+	access := newSaAccessObject(*account)
+	access.UID = "access-uid"
+	access.Status.NodeList = []string{"edge-a", "edge-b"}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-pod", Namespace: namespace},
+		Spec: v1.PodSpec{NodeName: "edge-b", ServiceAccountName: account.Name}}
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "edge-b", Labels: map[string]string{
+		"node-role.kubernetes.io/edge": "",
+	}}}
+	retained := newTestServiceAccountAccessObjectSync(access, "edge-b", "1")
+	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(account, access, pod, node, retained).
+		WithStatusSubresource(access).
+		WithIndex(&v1.Pod{}, podServiceAccountNameField, func(object client.Object) []string {
+			return []string{object.(*v1.Pod).Spec.ServiceAccountName}
+		}).Build()
+	messages := &recordingMessageLayer{}
+	writeError := errors.New("ObjectSync API unavailable")
+	controller := &Controller{Client: revocationWriteErrorClient{Client: api, err: writeError}, Reader: api, MessageLayer: messages}
+	request := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(access)}
+
+	_, err := controller.Reconcile(ctx, request)
+	require.ErrorIs(t, err, writeError)
+	var current policyv1alpha1.ServiceAccountAccess
+	require.NoError(t, api.Get(ctx, request.NamespacedName, &current))
+	require.Equal(t, []string{"edge-a", "edge-b"}, current.Status.NodeList)
+	require.Empty(t, messages.messages)
+
+	controller.Client = api
+	_, err = controller.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, api.Get(ctx, request.NamespacedName, &current))
+	require.Equal(t, []string{"edge-b"}, current.Status.NodeList)
+	var record reliablesyncsv1alpha1.ObjectSync
+	require.NoError(t, api.Get(ctx, client.ObjectKey{
+		Namespace: namespace, Name: synccontroller.BuildObjectSyncName("edge-a", string(access.UID)),
+	}, &record))
+	require.Equal(t, serviceAccountAccessKind, record.Spec.ObjectKind)
+	require.NotEmpty(t, messages.messages)
+	require.Contains(t, messages.messages[0].GetResource(), "/edge-a/")
+	require.Equal(t, model.DeleteOperation, messages.messages[0].GetOperation())
 }
 
 func (r *recordingMessageLayer) Send(message model.Message) error {

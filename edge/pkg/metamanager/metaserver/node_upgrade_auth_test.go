@@ -130,6 +130,36 @@ func TestNewClientCAPoolLoadsEveryCA(t *testing.T) {
 	require.Len(t, pool.Subjects(), 2)
 }
 
+func TestTLSListenerUsesRefreshedClientCA(t *testing.T) {
+	oldCA := newTestCAPEM(t, "old-ca")
+	newCA := newTestCAPEM(t, "new-ca")
+	extraCA := newTestCAPEM(t, "external-client-ca")
+	extraFile := filepath.Join(t.TempDir(), "external-client-ca.pem")
+	require.NoError(t, os.WriteFile(extraFile, extraCA, 0600))
+
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(oldCA))
+	listener, err := withReloadedClientCAs(&tls.Config{ClientAuth: tls.VerifyClientCertIfGiven}, func() *x509.CertPool {
+		return roots
+	}, extraFile)
+	require.NoError(t, err)
+	first, err := listener.GetConfigForClient(nil)
+	require.NoError(t, err)
+
+	roots = x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(newCA))
+	next, err := listener.GetConfigForClient(nil)
+	require.NoError(t, err)
+	wantOld := x509.NewCertPool()
+	require.True(t, wantOld.AppendCertsFromPEM(oldCA))
+	require.True(t, wantOld.AppendCertsFromPEM(extraCA))
+	wantNew := x509.NewCertPool()
+	require.True(t, wantNew.AppendCertsFromPEM(newCA))
+	require.True(t, wantNew.AppendCertsFromPEM(extraCA))
+	require.True(t, first.ClientCAs.Equal(wantOld))
+	require.True(t, next.ClientCAs.Equal(wantNew))
+}
+
 func newTestCAPEM(t *testing.T, commonName string) []byte {
 	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)

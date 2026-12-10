@@ -17,7 +17,12 @@ spec:
     matchLabels: {{- toYaml . | nindent 6 }}
     {{- end }}
   {{- with .Values.controllerManager.strategy }}
+  {{- if eq .type "Recreate" }}
+  strategy:
+    type: Recreate
+  {{- else }}
   strategy: {{ toYaml . | nindent 4 }}
+  {{- end }}
   {{- end }}
   template:
     metadata:

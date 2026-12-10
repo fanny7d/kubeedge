@@ -118,6 +118,7 @@ type ImagePrePullTemplate struct {
 
 	// RetryTimes specifies the retry times if image pull failed on each edgenode.
 	// Default to 0
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	RetryTimes int32 `json:"retryTimes,omitempty"`
 }
@@ -180,6 +181,10 @@ type ImagePrePullNodeTaskStatus struct {
 
 	// ImageStatus represents the prepull status for each image
 	ImageStatus []ImageStatus `json:"imageStatus,omitempty"`
+
+	// LastActivityTime is when CloudCore dispatched the task or accepted its latest report.
+	// +optional
+	LastActivityTime *metav1.Time `json:"lastActivityTime,omitempty"`
 
 	// NodeName is the name of edge node.
 	NodeName string `json:"nodeName,omitempty"`

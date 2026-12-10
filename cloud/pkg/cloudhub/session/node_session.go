@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -556,7 +557,12 @@ func (ns *NodeSession) saveClusterObjectSyncSuccessPoint(clusterObjectSyncName, 
 }
 
 func (ns *NodeSession) deleteSuccessPoint(resourceNamespace, objectSyncName string, msg *beehivemodel.Message) {
-	if resourceNamespace == models.NullNamespace {
+	resourceType, _ := messagelayer.GetResourceType(*msg)
+	if resourceType == beehivemodel.ResourceTypeSaAccess {
+		if err := ns.deleteServiceAccountAccessSyncPoint(resourceNamespace, objectSyncName, msg.GetResourceVersion()); err != nil {
+			klog.ErrorS(err, "Failed to acknowledge ServiceAccountAccess deletion", "namespace", resourceNamespace, "objectSync", objectSyncName)
+		}
+	} else if resourceNamespace == models.NullNamespace {
 		err := ns.reliableClient.
 			ReliablesyncsV1alpha1().ClusterObjectSyncs().
 			Delete(context.Background(), objectSyncName, *metav1.NewDeleteOptions(0))
@@ -573,7 +579,37 @@ func (ns *NodeSession) deleteSuccessPoint(resourceNamespace, objectSyncName stri
 		}
 	}
 
-	if err := ns.nodeMessagePool.AckMessageStore.Delete(msg); err != nil {
+	if err := ns.nodeMessagePool.DeleteAckMessageIfCurrent(msg); err != nil {
 		klog.Errorf("failed to delete message %v, err: %v", msg, err)
 	}
+}
+
+func (ns *NodeSession) deleteServiceAccountAccessSyncPoint(namespace, name, revokedVersion string) error {
+	ctx := context.Background()
+	client := ns.reliableClient.ReliablesyncsV1alpha1().ObjectSyncs(namespace)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		record, err := client.Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil
+		case err != nil:
+			return err
+		}
+		delivered := record.Status.ObjectResourceVersion
+		if revokedVersion != "" && delivered != "" && synccontroller.CompareResourceVersion(delivered, revokedVersion) > 0 {
+			return nil
+		}
+		if floor, err := strconv.ParseUint(record.Annotations[synccontroller.ServiceAccountAccessRevocationRevision], 10, 64); err == nil {
+			if version, err := strconv.ParseUint(revokedVersion, 10, 64); err == nil && version < floor {
+				return nil
+			}
+		}
+		options := *metav1.NewDeleteOptions(0)
+		options.Preconditions = &metav1.Preconditions{UID: &record.UID, ResourceVersion: &record.ResourceVersion}
+		err = client.Delete(ctx, name, options)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
 }

@@ -18,8 +18,10 @@ package message
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
@@ -51,10 +53,28 @@ type Resource struct {
 	APIVersion string
 	// ResourceType defines the node job resource of Kubernetes.(e.g., nodeupgradejob, imagepulljob, etc.)
 	ResourceType string
-	// JobName defines the name of the node job job resource.
+	// JobName is the job reference carried through the edge runner and reports.
 	JobName string
 	// NodeName defines the name of the node.
 	NodeName string
+}
+
+// JobReference includes the Kubernetes identity in the existing job name segment.
+// Older EdgeCore versions echo this segment unchanged, including after an upgrade.
+func JobReference(name string, uid types.UID) string {
+	if uid == "" {
+		return name
+	}
+	return name + "~" + string(uid)
+}
+
+// ParseJobReference accepts the plain names used by jobs dispatched before UID tagging.
+func ParseJobReference(reference string) (string, types.UID, error) {
+	name, uid, tagged := strings.Cut(reference, "~")
+	if name == "" || (tagged && (uid == "" || strings.Contains(uid, "~"))) {
+		return "", "", fmt.Errorf("invalid node job reference %q", reference)
+	}
+	return name, types.UID(uid), nil
 }
 
 // Check checks the resource fields.

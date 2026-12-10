@@ -136,6 +136,7 @@ spec:
                       RetryTimes specifies the retry times if image pull failed on each edgenode.
                       Default to 0
                     format: int32
+                    minimum: 0
                     type: integer
                   timeoutSeconds:
                     description: |-
@@ -359,6 +360,7 @@ spec:
                       RetryTimes specifies the retry times if image pull failed on each edgenode.
                       Default to 0
                     format: int32
+                    minimum: 0
                     type: integer
                   timeoutSeconds:
                     description: |-
@@ -435,6 +437,11 @@ spec:
                             type: string
                         type: object
                       type: array
+                    lastActivityTime:
+                      description: LastActivityTime is when CloudCore dispatched
+                        the task or accepted its latest report.
+                      format: date-time
+                      type: string
                     nodeName:
                       description: NodeName is the name of edge node.
                       type: string

@@ -18,20 +18,16 @@ package status
 
 import (
 	"context"
-	"reflect"
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestInit(t *testing.T) {
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	patches.ApplyMethodFunc(reflect.TypeOf((*StatusUpdater)(nil)), "WatchUpdateChannel", func() {})
-
-	Init(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	Init(ctx)
 	assert.NotNil(t, GetImagePrePullJobStatusUpdater())
 	assert.NotNil(t, GetNodeUpgradeJobStatusUpdater())
+	assert.NotNil(t, GetConfigeUpdateJobStatusUpdater())
 }

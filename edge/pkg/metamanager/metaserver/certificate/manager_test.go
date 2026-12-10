@@ -21,6 +21,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	clientcert "k8s.io/client-go/util/certificate"
 )
 
 var (
@@ -298,6 +300,42 @@ func TestWaitForCAReadyRetriesInvalidCloudResponse(t *testing.T) {
 	}
 }
 
+func TestColdStartupRetriesCAUntilItMatchesServingCertificate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	directory := t.TempDir()
+	manager := newTestManager(t, directory, now)
+	bootstrap := newTestCertificateAuthority(t, now).pem
+	serving := newTestCredentials(t, now, servingCertificateOptions{})
+	keyPair, err := tls.X509KeyPair(serving.servingPEM, serving.servingPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &testServingCertificateManager{Manager: manager.Manager}
+	manager.Manager = source
+	manager.cloudConnected = func() bool { return true }
+	fetches := 0
+	manager.fetchCA = func() ([]byte, error) {
+		fetches++
+		if fetches == 1 {
+			return bootstrap, nil
+		}
+		return serving.caPEM, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := manager.WaitForCAReady(ctx); err != nil {
+		t.Fatalf("bootstrap CA: %v", err)
+	}
+	source.current = &keyPair
+	if err := manager.WaitForCertReady(ctx); err != nil {
+		t.Fatalf("wait for compatible CA after the certificate was issued: %v", err)
+	}
+	cached, err := os.ReadFile(manager.caPath())
+	if err != nil || string(cached) != string(serving.caPEM) || fetches < 2 {
+		t.Fatalf("serving CA not installed, fetches=%d, err=%v", fetches, err)
+	}
+}
+
 func TestRefreshCAWhenConnectedReplacesOnlyCompatibleCA(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	tests := []struct {
@@ -334,8 +372,9 @@ func TestRefreshCAWhenConnectedReplacesOnlyCompatibleCA(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			if err := manager.RefreshCAWhenConnected(ctx); err != nil {
-				t.Fatalf("refresh CA: %v", err)
+			err := manager.RefreshCAWhenConnected(ctx)
+			if tt.wantReplace && err != nil || !tt.wantReplace && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unexpected refresh result for %s: %v", tt.name, err)
 			}
 			current, err := os.ReadFile(manager.caPath())
 			if err != nil {
@@ -351,6 +390,58 @@ func TestRefreshCAWhenConnectedReplacesOnlyCompatibleCA(t *testing.T) {
 				t.Fatal("incompatible CA replaced the cached CA")
 			}
 		})
+	}
+}
+
+type testServingCertificateManager struct {
+	clientcert.Manager
+	current *tls.Certificate
+}
+
+func (m *testServingCertificateManager) Current() *tls.Certificate {
+	return m.current
+}
+
+func TestRefreshCAWaitsForServingCertificateRotation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	directory := t.TempDir()
+	old := newTestCredentials(t, now, servingCertificateOptions{})
+	rotated := newTestCredentials(t, now, servingCertificateOptions{})
+	writeTestCredentials(t, directory, old)
+	manager := newTestManager(t, directory, now)
+
+	oldServing, err := tls.X509KeyPair(old.servingPEM, old.servingPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newServing, err := tls.X509KeyPair(rotated.servingPEM, rotated.servingPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &testServingCertificateManager{Manager: manager.Manager, current: &oldServing}
+	manager.Manager = source
+	manager.cloudConnected = func() bool { return true }
+	attempts := 0
+	manager.fetchCA = func() ([]byte, error) {
+		attempts++
+		if attempts == 2 {
+			current, err := os.ReadFile(manager.caPath())
+			if err != nil || string(current) != string(old.caPEM) {
+				t.Fatalf("cached CA changed before serving certificate rotation: %v", err)
+			}
+			source.current = &newServing
+		}
+		return rotated.caPEM, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := manager.RefreshCAWhenConnected(ctx); err != nil {
+		t.Fatalf("refresh CA after rotation: %v", err)
+	}
+	current, err := os.ReadFile(manager.caPath())
+	if err != nil || string(current) != string(rotated.caPEM) || attempts < 2 {
+		t.Fatalf("rotated CA did not replace old CA, attempts=%d, err=%v", attempts, err)
 	}
 }
 

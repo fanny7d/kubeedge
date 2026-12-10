@@ -18,6 +18,9 @@ package wrap
 
 import (
 	"fmt"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
@@ -26,10 +29,12 @@ import (
 type NodeJob interface {
 	// Name returns the name of the node job.
 	Name() string
+	UID() types.UID
 	// ResourceType returns the resource type of the node job.
 	ResourceType() string
 	// Concurrency returns the concurrency in the node job spec.
 	Concurrency() int
+	Timeout() time.Duration
 	// Spec returns the spec of the node job.
 	Spec() any
 	// Tasks returns the node tasks of the node job.
@@ -58,11 +63,11 @@ type NodeJobTask interface {
 func WithEventObj(obj any) (NodeJob, error) {
 	switch obj := obj.(type) {
 	case *operationsv1alpha2.NodeUpgradeJob:
-		return NewNodeUpgradeJob(obj), nil
+		return NewNodeUpgradeJob(obj.DeepCopy()), nil
 	case *operationsv1alpha2.ImagePrePullJob:
-		return NewImagePrepullJob(obj), nil
+		return NewImagePrepullJob(obj.DeepCopy()), nil
 	case *operationsv1alpha2.ConfigUpdateJob:
-		return NewConfigUpdateJob(obj), nil
+		return NewConfigUpdateJob(obj.DeepCopy()), nil
 	default:
 		return nil, fmt.Errorf("invalid event object type %T", obj)
 	}

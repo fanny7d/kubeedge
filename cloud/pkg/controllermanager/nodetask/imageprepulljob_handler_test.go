@@ -367,6 +367,11 @@ func TestImagePrePullJobUpdateJobStatus(t *testing.T) {
 func TestImagePrePullJobCheckTimeout(t *testing.T) {
 	ctx := context.TODO()
 
+	t.Run("job was removed", func(t *testing.T) {
+		handler := NewImagePrePullJobReconcileHandler(fakeImagePrePullJobClient(), nil)
+		require.NoError(t, handler.CheckTimeout(ctx, "test-job"))
+	})
+
 	t.Run("job is not in progress", func(t *testing.T) {
 		var updateJobStatusCalled bool
 		patches := gomonkey.NewPatches()

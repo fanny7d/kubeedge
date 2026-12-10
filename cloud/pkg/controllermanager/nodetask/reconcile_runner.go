@@ -25,10 +25,11 @@ import (
 	controllerruntime "sigs.k8s.io/controller-runtime"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
 )
 
 const (
-	NodeTaskReasonTimeout = "The node task has timed out"
+	NodeTaskReasonTimeout = nodetask.TimeoutReason
 )
 
 // NodeJobType uses to constrain paradigm type of node jobs.
@@ -96,17 +97,21 @@ func RunReconcile[T NodeJobType](
 	// The resource may no longer exist, in which case we stop processing.
 	if job == nil {
 		logger.V(2).Info("the node job is not found")
+		ReleaseTimeoutJob[T](ctx, req.Name, handler.GetResource())
 		return nil
+	}
+
+	if handler.IsDeleted(job) {
+		ReleaseTimeoutJob[T](ctx, req.Name, handler.GetResource())
+		if handler.NoFinalizer(job) {
+			return nil
+		}
+		return handler.RemoveFinalizer(ctx, job)
 	}
 
 	if handler.NoFinalizer(job) {
 		logger.V(2).Info("the node job has no finalizer, add finalizer")
 		return handler.AddFinalizer(ctx, job)
-	}
-
-	if handler.IsDeleted(job) {
-		ReleaseTimeoutJob[T](ctx, req.Name, handler.GetResource())
-		return handler.RemoveFinalizer(ctx, job)
 	}
 
 	if handler.NotInitialized(job) {
@@ -135,12 +140,17 @@ func RunReconcile[T NodeJobType](
 			if err != nil {
 				return err
 			}
+			if job == nil || handler.IsDeleted(job) || handler.IsFinalPhase(job) {
+				ReleaseTimeoutJob[T](ctx, req.Name, handler.GetResource())
+				return nil
+			}
 			changed := handler.CalculateStatus(ctx, job)
 			if changed {
 				return handler.UpdateJobStatus(ctx, job)
 			}
 			return nil
 		},
+		retry.Context(ctx),
 		retry.Delay(UpdateStatusRetryDelay),
 		retry.Attempts(UpdateStatusRetryAttempts),
 		retry.DelayType(retry.FixedDelay))

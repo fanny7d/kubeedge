@@ -17,18 +17,23 @@ limitations under the License.
 package metamanager
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	edgeconfig "github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
 	"github.com/kubeedge/beehive/pkg/common"
 	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	commodule "github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/dbclient"
 )
 
 // metaModule is metamanager implementation of Module interface
@@ -117,4 +122,46 @@ func TestParseServiceAccountTokenResourceKeepsResourceID(t *testing.T) {
 	if resourceID != "orangepi-agent" {
 		t.Fatalf("resource ID = %q, want %q", resourceID, "orangepi-agent")
 	}
+}
+
+func TestCacheRemoteServiceAccountTokenUnderRequestedAndIssuedKeys(t *testing.T) {
+	dao.Init("file:remote-token-cache-test?mode=memory&cache=shared", &edgeconfig.MetaManager{Enable: true})
+	manager := &metaManager{metaService: dbclient.NewMetaService()}
+	const namespace, name = "cache-tests", "agent"
+	resource := namespace + "/serviceaccounttoken/" + name
+	expirationRequested, expirationIssued := int64(3600), int64(600)
+	request := &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
+		ExpirationSeconds: &expirationRequested,
+		BoundObjectRef: &authenticationv1.BoundObjectReference{
+			APIVersion: "v1", Kind: "Pod", Name: "agent", UID: "pod-uid",
+		},
+	}}
+	message := func(operation string, tr *authenticationv1.TokenRequest) *model.Message {
+		return model.NewMessage("").SetResourceOperation(resource, operation).FillBody(tr)
+	}
+	explicit := request.DeepCopy()
+	explicit.Spec.Audiences = []string{"local-api"}
+	local := explicit.DeepCopy()
+	local.Status.Token = "local-test-token"
+	require.NoError(t, manager.cacheRemoteResponse(message(model.QueryOperation, explicit), message(model.ResponseOperation, local)))
+
+	issued := request.DeepCopy()
+	issued.Spec.Audiences = []string{"cloud-api"}
+	issued.Spec.ExpirationSeconds = &expirationIssued
+	issued.Status.Token = "cloud-test-token"
+	require.NoError(t, manager.cacheRemoteResponse(message(model.QueryOperation, request), message(model.ResponseOperation, issued)))
+
+	checkCached := func(key string, want *authenticationv1.TokenRequest) {
+		t.Helper()
+		rows, err := manager.metaService.QueryMeta("key", key)
+		require.NoError(t, err)
+		require.Len(t, *rows, 1)
+		var cached authenticationv1.TokenRequest
+		require.NoError(t, json.Unmarshal([]byte((*rows)[0]), &cached))
+		require.Equal(t, want.Status.Token, cached.Status.Token)
+		require.Equal(t, want.Spec, cached.Spec)
+	}
+	checkCached(client.KeyFunc(name, namespace, explicit), local)
+	checkCached(client.KeyFunc(name, namespace, request), issued)
+	checkCached(client.KeyFunc(name, namespace, issued), issued)
 }

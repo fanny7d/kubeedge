@@ -20,11 +20,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/cache"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodes"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
@@ -46,12 +51,13 @@ type DownstreamHandler interface {
 	InterruptExecutor(job any)
 
 	// UpdateNodeTaskStatus updates the status of the node task.
-	UpdateNodeTaskStatus(ctx context.Context, job wrap.NodeJob, task wrap.NodeJobTask)
+	UpdateNodeTaskStatus(ctx context.Context, job wrap.NodeJob, task wrap.NodeJobTask) error
 }
 
 const (
 	// downstreamChanSize is the limit size of the downstream channel.
-	downstreamChanSize = 10
+	downstreamChanSize      = 10
+	pendingJobRetryInterval = 5 * time.Second
 )
 
 var (
@@ -105,6 +111,25 @@ func Start(ctx context.Context) {
 	for _, handler := range downstreamHandlers {
 		go watchJobDownstream(ctx, handler)
 	}
+
+	factory := informers.GetInformersManager().GetKubeEdgeInformerFactory().Operations().V1alpha2()
+	jobInformers := []cache.SharedIndexInformer{
+		factory.NodeUpgradeJobs().Informer(),
+		factory.ImagePrePullJobs().Informer(),
+		factory.ConfigUpdateJobs().Informer(),
+	}
+	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+		sm, err := cloudhub.GetSessionManager()
+		if err != nil {
+			return
+		}
+		connected := nodes.GetManagedEdgeNodes(&sm.NodeSessions)
+		for _, informer := range jobInformers {
+			if informer.HasSynced() {
+				retryPendingJobs(ctx, informer.GetStore().List(), connected, sm.SendNodeTask)
+			}
+		}
+	}, pendingJobRetryInterval)
 }
 
 // watchJobDownstream watches the downstream channel and executes the node tasks.
@@ -114,25 +139,60 @@ func watchJobDownstream(ctx context.Context, handler DownstreamHandler) {
 		select {
 		case <-ctx.Done():
 			return
-		case obj := <-handler.ExecutorChan():
-			exec, loaded, err := executor.NewNodeTaskExecutor(ctx, obj, handler.UpdateNodeTaskStatus)
-			if err != nil {
-				logger.Error(err, "failed to create node task executor",
-					"type", obj.ResourceType(), "jobname", obj.Name())
-				continue
-			}
-			if loaded {
-				logger.V(1).Info("node task executor is already running, ignore it",
-					"type", obj.ResourceType(), "jobname", obj.Name())
-				continue
+		case obj, ok := <-handler.ExecutorChan():
+			if !ok {
+				return
 			}
 			sm, err := cloudhub.GetSessionManager()
 			if err != nil {
 				logger.Error(err, "failed to get session manager")
 				continue
 			}
-			logger.V(1).Info("execute the node task", "type", obj.ResourceType(), "jobname", obj.Name())
-			go exec.Execute(ctx, nodes.GetManagedEdgeNodes(&sm.NodeSessions))
+			connected := nodes.GetManagedEdgeNodes(&sm.NodeSessions)
+			dispatchJob(ctx, handler, obj, connected, sets.New(connected...), sm.SendNodeTask)
 		}
+	}
+}
+
+// retryPendingJobs revisits the informer cache because a local session becoming
+// available does not change the corresponding Job object.
+func retryPendingJobs(ctx context.Context, objects []any, connected []string, send executor.SendNodeTask) {
+	if len(connected) == 0 {
+		return
+	}
+	localNodes := sets.New(connected...)
+	for _, object := range objects {
+		if ctx.Err() != nil {
+			return
+		}
+		handler, err := MustGetHandlerWithObj(object)
+		if err != nil || !handler.CanDownstreamPhase(object) {
+			continue
+		}
+		job, err := wrap.WithEventObj(object)
+		if err != nil {
+			handler.Logger().Error(err, "failed to wrap pending node job")
+			continue
+		}
+		dispatchJob(ctx, handler, job, connected, localNodes, send)
+	}
+}
+
+func dispatchJob(ctx context.Context, handler DownstreamHandler, job wrap.NodeJob, connected []string, localNodes sets.Set[string],
+	send executor.SendNodeTask,
+) {
+	for _, task := range job.Tasks() {
+		if !task.CanExecute() || !localNodes.Has(task.NodeName()) {
+			continue
+		}
+		logger := handler.Logger().WithValues("type", job.ResourceType(), "jobname", job.Name())
+		exec, loaded, err := executor.NewNodeTaskExecutor(ctx, job, handler.UpdateNodeTaskStatus, send)
+		if err != nil {
+			logger.Error(err, "failed to create node task executor")
+		} else if !loaded {
+			logger.V(1).Info("execute the node task")
+			go exec.Execute(ctx, connected)
+		}
+		return
 	}
 }

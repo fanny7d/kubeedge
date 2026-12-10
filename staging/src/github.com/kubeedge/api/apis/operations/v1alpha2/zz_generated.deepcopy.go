@@ -112,6 +112,10 @@ func (in *ConfigUpdateJobNodeTaskStatus) DeepCopyInto(out *ConfigUpdateJobNodeTa
 		*out = make([]ConfigUpdateJobActionStatus, len(*in))
 		copy(*out, *in)
 	}
+	if in.LastActivityTime != nil {
+		in, out := &in.LastActivityTime, &out.LastActivityTime
+		*out = (*in).DeepCopy()
+	}
 	return
 }
 
@@ -344,6 +348,10 @@ func (in *ImagePrePullNodeTaskStatus) DeepCopyInto(out *ImagePrePullNodeTaskStat
 		*out = make([]ImageStatus, len(*in))
 		copy(*out, *in)
 	}
+	if in.LastActivityTime != nil {
+		in, out := &in.LastActivityTime, &out.LastActivityTime
+		*out = (*in).DeepCopy()
+	}
 	return
 }
 
@@ -498,6 +506,10 @@ func (in *NodeUpgradeJobNodeTaskStatus) DeepCopyInto(out *NodeUpgradeJobNodeTask
 		in, out := &in.ActionFlow, &out.ActionFlow
 		*out = make([]NodeUpgradeJobActionStatus, len(*in))
 		copy(*out, *in)
+	}
+	if in.LastActivityTime != nil {
+		in, out := &in.LastActivityTime, &out.LastActivityTime
+		*out = (*in).DeepCopy()
 	}
 	return
 }

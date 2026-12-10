@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
@@ -40,7 +41,7 @@ type UpstreamHandler interface {
 	GetAction(name string) *actionflow.Action
 
 	// UpdateNodeTaskStatus updates the status of node task.
-	UpdateNodeTaskStatus(jobName, nodeName string, isFinalAction bool, upmsg taskmsg.UpstreamMessage) error
+	UpdateNodeTaskStatus(ctx context.Context, jobName, nodeName string, jobUID types.UID, isFinalAction bool, upmsg taskmsg.UpstreamMessage) error
 }
 
 // upstreamHandlers is the map of upstream handlers.
@@ -80,7 +81,7 @@ func Start(ctx context.Context, statusChan <-chan model.Message) {
 					continue
 				}
 
-				if err := handleUpstreamMessage(handler, upmsg, res); err != nil {
+				if err := handleUpstreamMessage(ctx, handler, upmsg, res); err != nil {
 					handler.Logger().Error(err, "failed to update node task status",
 						"job name", res.JobName, "node name", res.NodeName)
 					continue
@@ -108,6 +109,7 @@ func parseUpstreamMessage(msg model.Message,
 }
 
 func handleUpstreamMessage(
+	ctx context.Context,
 	handler UpstreamHandler,
 	upmsg taskmsg.UpstreamMessage,
 	res taskmsg.Resource,
@@ -116,29 +118,25 @@ func handleUpstreamMessage(
 	if action == nil {
 		return fmt.Errorf("invalid %s action %s", res.ResourceType, upmsg.Action)
 	}
+	jobName, uid, err := taskmsg.ParseJobReference(res.JobName)
+	if err != nil {
+		return err
+	}
 	isFinalAction := upmsg.Succ && action.NextSuccessful == nil ||
 		!upmsg.Succ && action.NextFailure == nil
 
-	// It's the final action, so release the executor.
-	if isFinalAction {
-		if err := releaseExecutorConcurrent(res); err != nil {
-			return fmt.Errorf("failed to release executor concurrent, err: %v", err)
-		}
-	}
-
-	if err := handler.UpdateNodeTaskStatus(res.JobName, res.NodeName, isFinalAction, upmsg); err != nil {
-		return fmt.Errorf("failed to update node task status, err: %v", err)
-	}
-	return nil
-}
-
-func releaseExecutorConcurrent(res taskmsg.Resource) error {
+	// A report can arrive on a different CloudCore replica after a reconnect.
+	// Update Kubernetes even when there is no executor on this replica.
 	exec, err := executor.GetExecutor(res.ResourceType, res.JobName)
 	if err != nil && !errors.Is(err, executor.ErrExecutorNotExists) {
-		return fmt.Errorf("failed to get executor, err: %v", err)
+		return fmt.Errorf("failed to get executor: %w", err)
 	}
 	if exec != nil {
-		exec.FinishTask()
+		exec.ReportTask(res.NodeName, upmsg.Action, isFinalAction)
+	}
+
+	if err := handler.UpdateNodeTaskStatus(ctx, jobName, res.NodeName, uid, isFinalAction, upmsg); err != nil {
+		return fmt.Errorf("failed to update node task status: %w", err)
 	}
 	return nil
 }

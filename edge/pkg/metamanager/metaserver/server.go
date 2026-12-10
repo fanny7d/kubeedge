@@ -9,8 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -365,21 +365,18 @@ func (ls *MetaServer) prepareServer(ctx context.Context) error {
 
 	err = certificateManager.WaitForCAReady(ctx)
 	if err != nil {
-		return fmt.Errorf("wait for CA ready failed: %v", err)
+		return fmt.Errorf("wait for CA ready failed: %w", err)
 	}
 
 	certificateManager.Start()
+	context.AfterFunc(ctx, certificateManager.Stop)
 	err = certificateManager.WaitForCertReady(ctx)
 	if err != nil {
-		return fmt.Errorf("wait for cert ready failed: %v", err)
+		return fmt.Errorf("wait for cert ready failed: %w", err)
 	}
 
 	ls.serverCeriticateManager = certificateManager
-	go func() {
-		if err := certificateManager.RefreshCAWhenConnected(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			klog.Errorf("[metaserver] refresh cached Kubernetes CA: %v", err)
-		}
-	}()
+	go certificateManager.WatchCA(ctx)
 	return nil
 }
 
@@ -396,16 +393,7 @@ func (ls *MetaServer) getCertIPs() ([]net.IP, error) {
 }
 
 func (ls *MetaServer) makeTLSConfig() (*tls.Config, error) {
-	pool, err := newClientCAPool(
-		filepath.Join(certificate.CertificatesDir, "ca.crt"),
-		metaserverconfig.Config.TLSCaFile,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return &tls.Config{
-		ClientCAs:  pool,
+	return withReloadedClientCAs(&tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.VerifyClientCertIfGiven,
 		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -415,22 +403,59 @@ func (ls *MetaServer) makeTLSConfig() (*tls.Config, error) {
 			}
 			return cert, nil
 		},
-	}, nil
+	}, ls.serverCeriticateManager.ClientCAPool, metaserverconfig.Config.TLSCaFile)
+}
+
+func withReloadedClientCAs(base *tls.Config, caSource func() *x509.CertPool, extraFile string) (*tls.Config, error) {
+	var lock sync.Mutex
+	var currentRoots *x509.CertPool
+	var currentConfig *tls.Config
+	configForClient := func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		roots := caSource()
+		if roots == nil {
+			return nil, fmt.Errorf("no verified CA bundle available for the MetaServer")
+		}
+		if roots != currentRoots {
+			next := base.Clone()
+			next.ClientCAs = roots.Clone()
+			if err := appendClientCAFiles(next.ClientCAs, extraFile); err != nil {
+				return nil, err
+			}
+			currentRoots, currentConfig = roots, next
+		}
+		return currentConfig, nil
+	}
+	current, err := configForClient(nil)
+	if err != nil {
+		return nil, err
+	}
+	listener := current.Clone()
+	listener.GetConfigForClient = configForClient
+	return listener, nil
 }
 
 func newClientCAPool(caFiles ...string) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
+	if err := appendClientCAFiles(pool, caFiles...); err != nil {
+		return nil, err
+	}
+	return pool, nil
+}
+
+func appendClientCAFiles(pool *x509.CertPool, caFiles ...string) error {
 	for _, caFile := range caFiles {
 		if caFile == "" {
 			continue
 		}
 		ca, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, fmt.Errorf("read client CA file %q failed: %w", caFile, err)
+			return fmt.Errorf("read client CA file %q failed: %w", caFile, err)
 		}
 		if ok := pool.AppendCertsFromPEM(ca); !ok {
-			return nil, fmt.Errorf("failed to load client CA file %q", caFile)
+			return fmt.Errorf("failed to load client CA file %q", caFile)
 		}
 	}
-	return pool, nil
+	return nil
 }

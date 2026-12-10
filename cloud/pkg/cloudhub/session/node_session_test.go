@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -33,6 +35,8 @@ import (
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	tf "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/testing"
+	"github.com/kubeedge/kubeedge/cloud/pkg/synccontroller"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
 	mockcon "github.com/kubeedge/kubeedge/pkg/viaduct/pkg/conn/testing"
 )
 
@@ -97,6 +101,68 @@ func TestNodeSessionKeepAliveCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStaleAuthorizationDeleteAckPreservesNewDelivery(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "apps"
+	const uid = "access-uid"
+	object := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{UID: uid}}
+	record := &v1alpha1.ObjectSync{ObjectMeta: metav1.ObjectMeta{
+		Name: "edge-a." + uid, Namespace: namespace, UID: "record-uid", ResourceVersion: "8",
+	}}
+	record.Status.ObjectResourceVersion = "12"
+	client := fake.NewSimpleClientset(record)
+	pool := common.InitNodeMessagePool("edge-a")
+	t.Cleanup(pool.ShutDown)
+	ns := &NodeSession{reliableClient: client, nodeMessagePool: pool}
+	resource := "node/edge-a/apps/serviceaccountaccess/agent"
+	old := beehivemodel.NewMessage("").BuildRouter("policycontroller", "resource", resource, beehivemodel.DeleteOperation).
+		SetResourceVersion("11").FillBody(object)
+	next := beehivemodel.NewMessage("").BuildRouter("policycontroller", "resource", resource, beehivemodel.UpdateOperation).
+		SetResourceVersion("12").FillBody(object)
+	require.NoError(t, pool.AddAckMessage(next))
+
+	ns.deleteSuccessPoint(namespace, record.Name, old)
+	point, err := client.ReliablesyncsV1alpha1().ObjectSyncs(namespace).Get(ctx, record.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "12", point.Status.ObjectResourceVersion)
+	queued, err := pool.GetAckMessage(uid)
+	require.NoError(t, err)
+	require.Equal(t, next.GetID(), queued.GetID())
+
+	// A revocation can be reserved before the replacement grant is acknowledged.
+	point.Status.ObjectResourceVersion = "10"
+	point.Annotations = map[string]string{synccontroller.ServiceAccountAccessRevocationRevision: "12"}
+	_, err = client.ReliablesyncsV1alpha1().ObjectSyncs(namespace).Update(ctx, point, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	ns.deleteSuccessPoint(namespace, record.Name, old)
+	_, err = client.ReliablesyncsV1alpha1().ObjectSyncs(namespace).Get(ctx, record.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	current := beehivemodel.NewMessage("").BuildRouter("policycontroller", "resource", resource, beehivemodel.DeleteOperation).
+		SetResourceVersion("13").FillBody(object)
+	require.NoError(t, pool.AddAckMessage(current))
+	ns.deleteSuccessPoint(namespace, record.Name, current)
+	_, err = client.ReliablesyncsV1alpha1().ObjectSyncs(namespace).Get(ctx, record.Name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), err)
+	_, err = pool.GetAckMessage(uid)
+	require.Error(t, err)
+}
+
+func TestSendNodeTaskRequiresAnActiveLocalSession(t *testing.T) {
+	manager := NewSessionManager(10)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	manager.NodeSessions.Store("closed", &NodeSession{ctx: ctx})
+	message := *beehivemodel.NewMessage("")
+	require.ErrorIs(t, manager.SendNodeTask("moved", message), nodetask.ErrNoLocalSession)
+	require.ErrorIs(t, manager.SendNodeTask("closed", message), nodetask.ErrNoLocalSession)
+
+	mock := mockcon.NewMockConnection(gomock.NewController(t))
+	mock.EXPECT().WriteMessageAsync(&message).Return(errors.New("transport write failed"))
+	manager.NodeSessions.Store("connected", &NodeSession{ctx: context.Background(), connection: mock})
+	require.ErrorIs(t, manager.SendNodeTask("connected", message), nodetask.ErrDeliveryUncertain)
 }
 
 func TestNodeSessionSendNoAckMessage(t *testing.T) {

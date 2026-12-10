@@ -19,6 +19,7 @@ package logs
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -212,29 +213,23 @@ func (c *containerLogManager) Clean(ctx context.Context, containerID string) err
 	if resp.GetStatus() == nil {
 		return fmt.Errorf("container status is nil for %q", containerID)
 	}
-	logPath, err := c.validateLogPath(resp.GetStatus().GetLogPath())
+	logPath, err := c.relativeLogPath(resp.GetStatus().GetLogPath())
 	if err != nil {
-		return fmt.Errorf("refusing to clean container %q logs: %w", containerID, err)
+		klog.V(2).InfoS("Skipping log cleanup for an unsafe container log path", "containerID", containerID, "err", err)
+		return nil
 	}
-	pattern := fmt.Sprintf("%s*", logPath)
-	logs, err := c.osInterface.Glob(pattern)
-	if err != nil {
-		return fmt.Errorf("failed to list all log files with pattern %q: %v", pattern, err)
-	}
-
-	for _, l := range logs {
-		if _, err := c.validateLogPath(l); err != nil {
-			return fmt.Errorf("refusing to remove container %q log %q: %w", containerID, l, err)
+	if err := cleanContainerLogFiles(c.podLogsDirectory, logPath); err != nil {
+		if errors.Is(err, errUnsafeLogDirectory) {
+			klog.V(2).InfoS("Skipping log cleanup for an unsafe container log directory", "containerID", containerID, "err", err)
+			return nil
 		}
-		if err := c.osInterface.Remove(l); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove container %q log %q: %v", containerID, l, err)
-		}
+		return fmt.Errorf("clean container %q logs: %w", containerID, err)
 	}
 
 	return nil
 }
 
-func (c *containerLogManager) validateLogPath(logPath string) (string, error) {
+func (c *containerLogManager) relativeLogPath(logPath string) (string, error) {
 	if logPath == "" {
 		return "", fmt.Errorf("log path is empty")
 	}
@@ -255,7 +250,35 @@ func (c *containerLogManager) validateLogPath(logPath string) (string, error) {
 		return "", fmt.Errorf("log path %q is outside pod logs directory %q", cleanLogPath, podLogsDirectory)
 	}
 
-	return cleanLogPath, nil
+	return relativePath, nil
+}
+
+var errUnsafeLogDirectory = errors.New("unsafe container log directory")
+
+func cleanContainerLogFiles(root, relativePath string) error {
+	directory, err := openContainerLogDirectory(root, filepath.Dir(relativePath))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+
+	entries, err := directory.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	prefix := filepath.Base(relativePath)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if err := removeContainerLogEntry(directory, entry.Name()); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *containerLogManager) processQueueItems(ctx context.Context, worker int) {

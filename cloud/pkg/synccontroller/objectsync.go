@@ -2,6 +2,8 @@ package synccontroller
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
+	policyv1alpha1 "github.com/kubeedge/api/apis/policy/v1alpha1"
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
@@ -22,6 +25,10 @@ import (
 	commonconst "github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/pkg/metaserver/util"
 )
+
+// ServiceAccountAccessRevocationRevision fences acknowledgements from older
+// revocations against a delivery record reserved for a newer membership change.
+const ServiceAccountAccessRevocationRevision = "policy.kubeedge.io/revocation-revision"
 
 func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	var object metav1.Object
@@ -34,6 +41,7 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	gvr := gv.WithResource(resource)
 	nodeName := getNodeName(sync.Name)
 	resourceType := strings.ToLower(sync.Spec.ObjectKind)
+	isAccess := gv == policyv1alpha1.SchemeGroupVersion && resourceType == model.ResourceTypeSaAccess
 
 	lister, err := sctl.informerManager.GetLister(gvr)
 	if err != nil {
@@ -43,7 +51,11 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	ret, err := lister.ByNamespace(sync.Namespace).Get(sync.Spec.ObjectName)
 
 	if apierrors.IsNotFound(err) {
-		sctl.gcOrphanedObjectSync(sync)
+		if isAccess {
+			sctl.reconcileServiceAccountAccessDeletion(sync, nodeName)
+		} else {
+			sctl.gcOrphanedObjectSync(sync)
+		}
 		return
 	} else if err != nil || ret == nil {
 		klog.Errorf("failed to get obj(gvr:%v,namespace:%v,name:%v), %v", gvr, sync.Namespace, sync.Spec.ObjectName, err)
@@ -57,11 +69,59 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 
 	syncObjUID := getObjectUID(sync.Name)
 	if syncObjUID != string(object.GetUID()) {
-		sctl.gcOrphanedObjectSync(sync)
+		if isAccess {
+			sctl.reconcileServiceAccountAccessDeletion(sync, nodeName)
+		} else {
+			sctl.gcOrphanedObjectSync(sync)
+		}
 		return
 	}
 
+	if isAccess {
+		nodes, err := serviceAccountAccessNodes(object)
+		if err != nil {
+			klog.ErrorS(err, "Could not read authorization snapshot membership", "namespace", sync.Namespace, "name", sync.Spec.ObjectName)
+			return
+		}
+		if object.GetDeletionTimestamp() != nil || !slices.Contains(nodes, nodeName) {
+			sctl.reconcileServiceAccountAccessDeletion(sync, nodeName)
+			return
+		}
+	}
+
 	sendEvents(nodeName, sync, resourceType, object.GetResourceVersion(), object)
+}
+
+func (sctl *SyncController) reconcileServiceAccountAccessDeletion(sync *v1alpha1.ObjectSync, nodeName string) {
+	// Verify the removal against the API server. A delayed informer snapshot
+	// can still omit a node that has since been granted access again.
+	access, err := sctl.crdclient.PolicyV1alpha1().ServiceAccountAccesses(sync.Namespace).
+		Get(context.Background(), sync.Spec.ObjectName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || (err == nil && string(access.UID) != getObjectUID(sync.Name)) {
+		sctl.gcOrphanedObjectSync(sync)
+		return
+	}
+	if err != nil {
+		klog.ErrorS(err, "Could not confirm authorization snapshot removal", "namespace", sync.Namespace, "name", sync.Spec.ObjectName)
+		return
+	}
+	if access.DeletionTimestamp == nil && slices.Contains(access.Status.NodeList, nodeName) {
+		sendEvents(nodeName, sync, model.ResourceTypeSaAccess, access.ResourceVersion, access)
+		return
+	}
+	sctl.sendObjectSyncDelete(sync, access.ResourceVersion)
+}
+
+func serviceAccountAccessNodes(object metav1.Object) ([]string, error) {
+	switch access := object.(type) {
+	case *policyv1alpha1.ServiceAccountAccess:
+		return access.Status.NodeList, nil
+	case *unstructured.Unstructured:
+		nodes, _, err := unstructured.NestedStringSlice(access.Object, "status", "nodeList")
+		return nodes, err
+	default:
+		return nil, fmt.Errorf("unexpected ServiceAccountAccess lister object %T", object)
+	}
 }
 
 // gcOrphanedObjectSync try to send delete message to the edge node
@@ -70,9 +130,13 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 // directly in the `cloudHub`. But if message build failed, the objectSync
 // will be deleted directly in the `syncController`.
 func (sctl *SyncController) gcOrphanedObjectSync(sync *v1alpha1.ObjectSync) {
+	sctl.sendObjectSyncDelete(sync, "")
+}
+
+func (sctl *SyncController) sendObjectSyncDelete(sync *v1alpha1.ObjectSync, resourceVersion string) {
 	resourceType := strings.ToLower(sync.Spec.ObjectKind)
 	nodeName := getNodeName(sync.Name)
-	klog.V(4).Infof("%s: %s has been deleted in K8s, send the delete event to edge in sync loop", resourceType, sync.Spec.ObjectName)
+	klog.V(4).InfoS("Deleting resource from edge in sync loop", "kind", resourceType, "name", sync.Spec.ObjectName, "node", nodeName)
 
 	object := &unstructured.Unstructured{}
 	object.SetAPIVersion(sync.Spec.ObjectAPIVersion)
@@ -80,6 +144,7 @@ func (sctl *SyncController) gcOrphanedObjectSync(sync *v1alpha1.ObjectSync) {
 	object.SetNamespace(sync.Namespace)
 	object.SetName(sync.Spec.ObjectName)
 	object.SetUID(types.UID(getObjectUID(sync.Name)))
+	object.SetResourceVersion(resourceVersion)
 	if msg := buildEdgeControllerMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.DeleteOperation, object); msg != nil {
 		beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
 	} else {

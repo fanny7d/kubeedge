@@ -18,19 +18,15 @@ package upstream
 
 import (
 	"context"
-	"errors"
-	"reflect"
-	"sync"
 	"testing"
+	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
 
-	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/beehive/pkg/core/model"
-	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
@@ -38,154 +34,53 @@ func TestStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	patches.ApplyFunc(handleUpstreamMessage, func(
-		handler UpstreamHandler,
-		upmsg taskmsg.UpstreamMessage,
-		res taskmsg.Resource,
-	) error {
-		assert.Equal(t, res.ResourceType, "imageprepulljob")
-		assert.Equal(t, res.JobName, "test-job")
-		assert.Equal(t, res.NodeName, "node1")
-		assert.Equal(t, upmsg.Action, string(operationsv1alpha2.ImagePrePullJobActionPull))
-		assert.True(t, upmsg.Succ)
-		assert.NotNil(t, handler)
-		wg.Done()
-		return nil
-	})
-
 	Init(ctx)
-	statusChan := make(chan model.Message)
+	results := make(chan status.TryUpdateStatusOptions, 1)
+	original := upstreamHandlers[ops.ResourceImagePrePullJob]
+	t.Cleanup(func() { upstreamHandlers[ops.ResourceImagePrePullJob] = original })
+	upstreamHandlers[ops.ResourceImagePrePullJob] = &ImagePrePullJobHandler{
+		logger: klog.Background(),
+		updateStatus: func(_ context.Context, opts status.TryUpdateStatusOptions) error {
+			results <- opts
+			return nil
+		},
+	}
+
+	statusChan := make(chan model.Message, 1)
 	Start(ctx, statusChan)
 	statusChan <- model.Message{
 		Router: model.MessageRoute{
-			Resource: "operations.kubeedge.io/v1alpha2/imageprepulljob/test-job/node/node1",
+			Resource: "operations.kubeedge.io/v1alpha2/imageprepulljob/test-job~job-uid/node/node1",
 		},
 		Content: taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.ImagePrePullJobActionPull),
+			Action: string(ops.ImagePrePullJobActionPull),
 			Succ:   true,
 		},
 	}
-	wg.Wait()
+	close(statusChan)
+	select {
+	case opts := <-results:
+		require.Equal(t, "test-job", opts.JobName)
+		require.EqualValues(t, "job-uid", opts.JobUID)
+		require.Equal(t, "node1", opts.NodeName)
+		require.Equal(t, ops.NodeTaskPhaseSuccessful, opts.Phase)
+	case <-time.After(3 * time.Second):
+		t.Fatal("status update was not received")
+	}
 }
 
-func TestHandleUpstreamMessage(t *testing.T) {
+func TestHandleUpstreamMessageRejectsInvalidActionAndReference(t *testing.T) {
+	ctx := context.Background()
 	res := taskmsg.Resource{
-		APIVersion:   "operations.kubeedge.io/v1alpha2",
-		ResourceType: "imageprepulljob",
-		JobName:      "test-job",
+		ResourceType: ops.ResourceImagePrePullJob,
+		JobName:      "test-job~job-uid",
 		NodeName:     "node1",
 	}
-	handler := &ImagePrePullJobHandler{
-		logger: klog.Background(),
-	}
+	handler := &ImagePrePullJobHandler{}
+	require.ErrorContains(t, handleUpstreamMessage(ctx, handler, taskmsg.UpstreamMessage{Action: "invalid"}, res),
+		"invalid imageprepulljob action invalid")
 
-	var releaseExecutorCalled bool
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	patches.ApplyFunc(releaseExecutorConcurrent, func(_res taskmsg.Resource) error {
-		releaseExecutorCalled = true
-		return nil
-	})
-	patches.ApplyMethodFunc(reflect.TypeOf(handler), "UpdateNodeTaskStatus",
-		func(_jobName, _nodeName string, _isFinalAction bool, _upmsg taskmsg.UpstreamMessage) error {
-			return nil
-		})
-
-	t.Run("invalid action", func(t *testing.T) {
-		upmsg := taskmsg.UpstreamMessage{
-			Action: "invalid",
-			Succ:   true,
-		}
-		err := handleUpstreamMessage(handler, upmsg, res)
-		require.ErrorContains(t, err, "invalid imageprepulljob action invalid")
-	})
-
-	t.Run("not final action", func(t *testing.T) {
-		releaseExecutorCalled = false
-		upmsg := taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.ImagePrePullJobActionCheck),
-			Succ:   true,
-		}
-		err := handleUpstreamMessage(handler, upmsg, res)
-		require.NoError(t, err)
-		assert.False(t, releaseExecutorCalled)
-	})
-
-	t.Run("is final action", func(t *testing.T) {
-		releaseExecutorCalled = false
-		upmsg := taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.ImagePrePullJobActionPull),
-			Succ:   true,
-		}
-		err := handleUpstreamMessage(handler, upmsg, res)
-		require.NoError(t, err)
-		assert.True(t, releaseExecutorCalled)
-	})
-}
-
-func TestReleaseExecutorConcurrent(t *testing.T) {
-	var finishTaskCalled bool
-
-	globpatches := gomonkey.NewPatches()
-	defer globpatches.Reset()
-
-	globpatches.ApplyFunc(executor.GetExecutor, func(resourceType, _jobname string,
-	) (*executor.NodeTaskExecutor, error) {
-		switch resourceType {
-		case "fake":
-			return &executor.NodeTaskExecutor{}, nil
-		case "wantError":
-			return nil, errors.New("test error")
-		default:
-			return nil, executor.ErrExecutorNotExists
-		}
-	})
-
-	globpatches.ApplyMethodFunc(reflect.TypeOf((*executor.NodeTaskExecutor)(nil)),
-		"FinishTask", func() {
-			finishTaskCalled = true
-		})
-
-	t.Run("get executor failed", func(t *testing.T) {
-		finishTaskCalled = false
-		res := taskmsg.Resource{
-			APIVersion:   "operations.kubeedge.io/v1alpha2",
-			ResourceType: "wantError",
-			JobName:      "test-job",
-			NodeName:     "node1",
-		}
-		err := releaseExecutorConcurrent(res)
-		require.ErrorContains(t, err, "failed to get executor")
-	})
-
-	t.Run("executor not exists", func(t *testing.T) {
-		res := taskmsg.Resource{
-			APIVersion:   "operations.kubeedge.io/v1alpha2",
-			ResourceType: "notExists",
-			JobName:      "test-job",
-			NodeName:     "node1",
-		}
-		err := releaseExecutorConcurrent(res)
-		require.NoError(t, err)
-		assert.False(t, finishTaskCalled)
-	})
-
-	t.Run("finish task", func(t *testing.T) {
-		res := taskmsg.Resource{
-			APIVersion:   "operations.kubeedge.io/v1alpha2",
-			ResourceType: "fake",
-			JobName:      "test-job",
-			NodeName:     "node1",
-		}
-		err := releaseExecutorConcurrent(res)
-		require.NoError(t, err)
-		assert.True(t, finishTaskCalled)
-	})
+	res.JobName = "test-job~"
+	require.ErrorContains(t, handleUpstreamMessage(ctx, handler, taskmsg.UpstreamMessage{Action: "Pull"}, res),
+		"invalid node job reference")
 }

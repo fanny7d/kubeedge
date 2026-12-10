@@ -389,9 +389,9 @@ func (w *workers) addJob(node v1alpha1.TaskStatus, index int, e *Executor) error
 
 func (e *Executor) handelTimeOutJob(index int) {
 	lastState := e.nodes[index].State
-	timeoutSecond := *e.task.TimeOutSeconds
-	if timeoutSecond == 0 {
-		timeoutSecond = TimeOutSecond
+	timeoutSecond := uint32(TimeOutSecond)
+	if seconds := e.task.TimeOutSeconds; seconds != nil && *seconds > 0 {
+		timeoutSecond = *seconds
 	}
 	err := wait.Poll(1*time.Second, time.Duration(timeoutSecond)*time.Second, func() (bool, error) {
 		if lastState != e.nodes[index].State || fsm.TaskFinish(e.nodes[index].State) {

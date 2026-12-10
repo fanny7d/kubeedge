@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	controllerruntime "sigs.k8s.io/controller-runtime"
@@ -105,6 +106,57 @@ func TestRunReconcile(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, handler.called["CalculateStatus"])
 	})
+
+	t.Run("deleting job without our finalizer", func(t *testing.T) {
+		handler := &fakeReconcileHandler{obj: &operationsv1alpha2.ImagePrePullJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              req.Name,
+				Finalizers:        []string{"example.com/other-finalizer"},
+				DeletionTimestamp: &metav1.Time{Time: time.Now()},
+			},
+		}}
+
+		require.NoError(t, RunReconcile(ctx, req, handler))
+		require.Zero(t, handler.called["AddFinalizer"])
+		require.Zero(t, handler.called["RemoveFinalizer"])
+	})
+}
+
+func TestRunReconcileStopsTimeoutWhenJobDisappears(t *testing.T) {
+	ctx := context.Background()
+	const jobName = "deleted-during-reconcile"
+	job := &operationsv1alpha2.ImagePrePullJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       jobName,
+			Finalizers: []string{operationsv1alpha2.FinalizerImagePrePullJob},
+		},
+		Status: operationsv1alpha2.ImagePrePullJobStatus{
+			Phase: operationsv1alpha2.JobPhaseInProgress,
+		},
+	}
+	handler := &jobDeletedOnRefetch{fakeReconcileHandler{obj: job}}
+	req := controllerruntime.Request{NamespacedName: types.NamespacedName{Name: jobName}}
+	t.Cleanup(func() {
+		ReleaseTimeoutJob[operationsv1alpha2.ImagePrePullJob](ctx, jobName, handler.GetResource())
+	})
+
+	require.NoError(t, RunReconcile(ctx, req, handler))
+	require.Equal(t, 2, handler.called["GetJob"])
+	require.Zero(t, handler.called["CalculateStatus"])
+	_, running := timeoutJobs.Load(timeoutJobsKey(jobName, handler.GetResource()))
+	require.False(t, running)
+}
+
+type jobDeletedOnRefetch struct {
+	fakeReconcileHandler
+}
+
+func (h *jobDeletedOnRefetch) GetJob(ctx context.Context, req controllerruntime.Request) (*operationsv1alpha2.ImagePrePullJob, error) {
+	job, err := h.fakeReconcileHandler.GetJob(ctx, req)
+	if h.called["GetJob"] > 1 {
+		return nil, nil
+	}
+	return job, err
 }
 
 type fakeReconcileHandler struct {

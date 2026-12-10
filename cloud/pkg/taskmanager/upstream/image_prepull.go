@@ -19,23 +19,21 @@ package upstream
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
-	crdcliset "github.com/kubeedge/api/client/clientset/versioned"
-	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
 type ImagePrePullJobHandler struct {
-	logger logr.Logger
-	crdcli crdcliset.Interface
+	logger       logr.Logger
+	updateStatus func(context.Context, status.TryUpdateStatusOptions) error
 }
 
 // Check whether ImagePrePullJobHandler implements UpstreamHandler interface.
@@ -47,7 +45,9 @@ func newImagePrePullJobHandler(ctx context.Context) *ImagePrePullJobHandler {
 		WithName(fmt.Sprintf("upstream-%s", operationsv1alpha2.ResourceImagePrePullJob))
 	return &ImagePrePullJobHandler{
 		logger: logger,
-		crdcli: client.GetCRDClient(),
+		updateStatus: func(ctx context.Context, opts status.TryUpdateStatusOptions) error {
+			return status.GetImagePrePullJobStatusUpdater().Update(ctx, opts)
+		},
 	}
 }
 
@@ -60,51 +60,37 @@ func (ImagePrePullJobHandler) GetAction(name string) *actionflow.Action {
 }
 
 func (h *ImagePrePullJobHandler) UpdateNodeTaskStatus(
+	ctx context.Context,
 	jobName, nodeName string,
+	jobUID types.UID,
 	isFinalAction bool,
 	upmsg taskmsg.UpstreamMessage,
 ) error {
-	var (
-		actoinStatus operationsv1alpha2.ImagePrePullJobActionStatus
-		err          error
-		wg           sync.WaitGroup
-	)
-
-	actoinStatus.Action = operationsv1alpha2.ImagePrePullJobAction(upmsg.Action)
-	if upmsg.Succ {
-		actoinStatus.Status = metav1.ConditionTrue
-	} else {
-		actoinStatus.Status = metav1.ConditionFalse
-		actoinStatus.Reason = upmsg.Reason
+	actionStatus := &operationsv1alpha2.ImagePrePullJobActionStatus{
+		Action: operationsv1alpha2.ImagePrePullJobAction(upmsg.Action),
+		Time:   upmsg.FinishTime,
+		Status: metav1.ConditionTrue,
 	}
-	actoinStatus.Time = upmsg.FinishTime
+	if !upmsg.Succ {
+		actionStatus.Status = metav1.ConditionFalse
+		actionStatus.Reason = upmsg.Reason
+	}
 
 	phase := operationsv1alpha2.NodeTaskPhaseInProgress
 	if isFinalAction {
-		if upmsg.Succ {
-			phase = operationsv1alpha2.NodeTaskPhaseSuccessful
-		} else {
+		phase = operationsv1alpha2.NodeTaskPhaseSuccessful
+		if !upmsg.Succ {
 			phase = operationsv1alpha2.NodeTaskPhaseFailure
 		}
 	}
 
-	wg.Add(1)
-	opts := status.UpdateStatusOptions{
-		TryUpdateStatusOptions: status.TryUpdateStatusOptions{
-			JobName:      jobName,
-			NodeName:     nodeName,
-			Phase:        phase,
-			ExtendInfo:   upmsg.Extend,
-			ActionStatus: &actoinStatus,
-		},
-		Callback: func(err error) {
-			if err != nil {
-				err = fmt.Errorf("failed to update image prepull job status, err: %v", err)
-			}
-			wg.Done()
-		},
-	}
-	status.GetImagePrePullJobStatusUpdater().UpdateStatus(opts)
-	wg.Wait()
-	return err
+	return h.updateStatus(ctx, status.TryUpdateStatusOptions{
+		JobName:      jobName,
+		JobUID:       jobUID,
+		NodeName:     nodeName,
+		Phase:        phase,
+		Reason:       actionStatus.Reason,
+		ExtendInfo:   upmsg.Extend,
+		ActionStatus: actionStatus,
+	})
 }

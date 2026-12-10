@@ -18,6 +18,7 @@ package edge
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,12 +26,13 @@ import (
 
 func TestJSONFileReporter(t *testing.T) {
 	srcJSONFile := upgradeReportJSONFile
-	upgradeReportJSONFile = "test.json"
+	upgradeReportJSONFile = filepath.Join(t.TempDir(), "upgrade_report.json")
 	defer func() {
 		upgradeReportJSONFile = srcJSONFile
 	}()
 
 	t.Run("report upgrade successful", func(t *testing.T) {
+		t.Setenv(JobReferenceEnv, "")
 		var err error
 		err = NewJSONFileReporter(EventTypeBackup, "v1.20.0", "").
 			Report(nil)
@@ -45,9 +47,12 @@ func TestJSONFileReporter(t *testing.T) {
 		assert.True(t, info.Success)
 		assert.Empty(t, info.ErrorMessage)
 		assert.Equal(t, "v1.20.0", info.FromVersion)
+		assert.True(t, info.MatchesJob("older-keadm-job"))
 	})
 
 	t.Run("report upgrade failed", func(t *testing.T) {
+		const reference = "upgrade-job~previous-uid"
+		t.Setenv(JobReferenceEnv, reference)
 		var err error
 		err = NewJSONFileReporter(EventTypeUpgrade, "v1.20.0", "v1.21.0").
 			Report(errors.New("test error"))
@@ -63,5 +68,8 @@ func TestJSONFileReporter(t *testing.T) {
 		assert.Equal(t, "test error", info.ErrorMessage)
 		assert.Equal(t, "v1.20.0", info.FromVersion)
 		assert.Equal(t, "v1.21.0", info.ToVersion)
+		assert.Equal(t, reference, info.JobReference)
+		assert.True(t, info.MatchesJob(reference))
+		assert.False(t, info.MatchesJob("upgrade-job~current-uid"))
 	})
 }

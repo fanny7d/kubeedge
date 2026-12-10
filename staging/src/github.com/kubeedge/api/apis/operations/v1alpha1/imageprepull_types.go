@@ -109,6 +109,7 @@ type ImagePrePullTemplate struct {
 
 	// RetryTimes specifies the retry times if image pull failed on each edgenode.
 	// Default to 0
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	RetryTimes int32 `json:"retryTimes,omitempty"`
 }

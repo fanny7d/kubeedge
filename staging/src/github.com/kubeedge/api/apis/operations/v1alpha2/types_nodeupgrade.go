@@ -219,6 +219,10 @@ type NodeUpgradeJobNodeTaskStatus struct {
 	// HistoricVersion represents for the historic status of the EdgeCore.
 	HistoricVersion string `json:"historicVersion,omitempty"`
 
+	// LastActivityTime is when CloudCore dispatched the task or accepted its latest report.
+	// +optional
+	LastActivityTime *metav1.Time `json:"lastActivityTime,omitempty"`
+
 	// NodeName is the name of edge node.
 	NodeName string `json:"nodeName,omitempty"`
 

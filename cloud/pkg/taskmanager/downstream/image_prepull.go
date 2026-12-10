@@ -32,6 +32,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
+	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
 type ImagePrePullJobHandler struct {
@@ -73,7 +74,8 @@ func (h *ImagePrePullJobHandler) CanDownstreamPhase(obj any) bool {
 	}
 	// TODO: retry execution is not supported due to some reasons.
 	// To support retry execution, the cloud edge needs to consider many situations.
-	return job.Status.Phase == operationsv1alpha2.JobPhaseInit
+	return job.DeletionTimestamp == nil && (job.Status.Phase == operationsv1alpha2.JobPhaseInit ||
+		job.Status.Phase == operationsv1alpha2.JobPhaseInProgress)
 }
 
 func (h *ImagePrePullJobHandler) ExecutorChan() chan wrap.NodeJob {
@@ -86,14 +88,13 @@ func (h *ImagePrePullJobHandler) InterruptExecutor(obj any) {
 		h.logger.Error(nil, "failed to convert obj to ImagePrePullJob", "invalid type", reflect.TypeOf(obj))
 		return
 	}
-	exec, err := executor.GetExecutor(operationsv1alpha2.ResourceImagePrePullJob, job.Name)
+	exec, err := executor.GetExecutor(operationsv1alpha2.ResourceImagePrePullJob, taskmsg.JobReference(job.Name, job.UID))
 	if err != nil && !errors.Is(err, executor.ErrExecutorNotExists) {
 		h.logger.Error(err, "failed to get executor", "job name", job.Name)
 		return
 	}
 	if exec != nil {
 		exec.Interrupt()
-		executor.RemoveExecutor(operationsv1alpha2.ResourceImagePrePullJob, job.Name)
 	}
 }
 
@@ -101,32 +102,20 @@ func (h *ImagePrePullJobHandler) UpdateNodeTaskStatus(
 	ctx context.Context,
 	job wrap.NodeJob,
 	task wrap.NodeJobTask,
-) {
-	imagePrepullJob, ok := job.GetObject().(*operationsv1alpha2.ImagePrePullJob)
-	if !ok {
-		h.logger.Error(nil, "failed to convert job to ImagePrePullJob",
-			"invalid type", reflect.TypeOf(job.GetObject()))
-		return
-	}
+) error {
 	taskStatus, ok := task.GetObject().(*operationsv1alpha2.ImagePrePullNodeTaskStatus)
 	if !ok {
-		h.logger.Error(nil, "failed to convert task to ImagePrePullNodeTaskStatus",
-			"invalid type", reflect.TypeOf(task.GetObject()))
-		return
+		return fmt.Errorf("invalid ImagePrePullJob node task status: %T", task.GetObject())
 	}
-	opts := status.UpdateStatusOptions{
-		TryUpdateStatusOptions: status.TryUpdateStatusOptions{
-			JobName:  imagePrepullJob.Name,
-			NodeName: taskStatus.NodeName,
-			Phase:    taskStatus.Phase,
-			Reason:   taskStatus.Reason,
-		},
-		Callback: func(err error) {
-			if err != nil {
-				h.logger.Error(err, "failed to update ImagePrePullJob node task status",
-					"job name", imagePrepullJob.Name, "node name", taskStatus.NodeName)
-			}
-		},
-	}
-	status.GetImagePrePullJobStatusUpdater().UpdateStatus(opts)
+
+	return status.GetImagePrePullJobStatusUpdater().Update(ctx, status.TryUpdateStatusOptions{
+		JobName:      job.Name(),
+		JobUID:       job.UID(),
+		NodeName:     taskStatus.NodeName,
+		Phase:        taskStatus.Phase,
+		Reason:       taskStatus.Reason,
+		Start:        taskStatus.Phase == operationsv1alpha2.NodeTaskPhaseInProgress,
+		CheckTimeout: taskStatus.Phase == operationsv1alpha2.NodeTaskPhaseUnknown,
+		ReleaseClaim: taskStatus.Phase == operationsv1alpha2.NodeTaskPhasePending,
+	})
 }

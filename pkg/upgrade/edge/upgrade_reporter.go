@@ -37,6 +37,8 @@ const (
 	EventTypeUpgrade      = "Upgrade"
 	EventTypeRollback     = "Rollback"
 	EventTypeConfigUpdate = "ConfigUpdate"
+	// JobReferenceEnv carries the node job reference across a keadm process and EdgeCore restart.
+	JobReferenceEnv = "KUBEEDGE_NODE_UPGRADE_JOB_REFERENCE"
 )
 
 var upgradeReportJSONFile = filepath.Join(constants.KubeEdgePath, "upgrade_report.json")
@@ -53,6 +55,12 @@ type JSONReporterInfo struct {
 	ToVersion string `json:"toVersion"`
 	// ErrorMessage uses to save error messages when an upgrade event fails.
 	ErrorMessage string `json:"errorMessage,omitempty"`
+	JobReference string `json:"jobReference,omitempty"`
+}
+
+// MatchesJob permits reports written by older keadm versions without a job reference.
+func (info JSONReporterInfo) MatchesJob(jobReference string) bool {
+	return info.JobReference == "" || info.JobReference == jobReference
 }
 
 // JSONFileReporter reports the result of the upgrade related commands to a JSON file.
@@ -73,10 +81,11 @@ func NewJSONFileReporter(eventType, fromVer, toVer string) Reporter {
 
 func (r JSONFileReporter) Report(inerr error) error {
 	info := JSONReporterInfo{
-		EventType:   r.EventType,
-		Success:     inerr == nil,
-		ToVersion:   r.ToVersion,
-		FromVersion: r.FromVersion,
+		EventType:    r.EventType,
+		Success:      inerr == nil,
+		ToVersion:    r.ToVersion,
+		FromVersion:  r.FromVersion,
+		JobReference: os.Getenv(JobReferenceEnv),
 	}
 	if inerr != nil {
 		info.ErrorMessage = inerr.Error()

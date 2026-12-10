@@ -64,6 +64,7 @@ type ServerCertificateManager struct {
 	fetchCA        func() ([]byte, error)
 	retryInterval  time.Duration
 	remoteCASynced atomic.Bool
+	clientRoots    atomic.Pointer[x509.CertPool]
 }
 
 func NewServerCertificateManager(
@@ -163,11 +164,23 @@ func (scm *ServerCertificateManager) validateCurrentServingCertificate() error {
 	if err != nil {
 		return err
 	}
-	return scm.validateCurrentServingCertificateWithRoots(roots)
+	if err := scm.validateCurrentServingCertificateWithRoots(roots); err != nil {
+		return err
+	}
+	scm.clientRoots.Store(roots)
+	return nil
+}
+
+// ClientCAPool returns the current published client trust pool. Callers must not modify it.
+func (scm *ServerCertificateManager) ClientCAPool() *x509.CertPool {
+	return scm.clientRoots.Load()
 }
 
 func (scm *ServerCertificateManager) validateCurrentServingCertificateWithRoots(roots *x509.CertPool) error {
-	current := scm.Current()
+	return scm.validateServingCertificateWithRoots(scm.Current(), roots)
+}
+
+func (scm *ServerCertificateManager) validateServingCertificateWithRoots(current *tls.Certificate, roots *x509.CertPool) error {
 	if current == nil {
 		return fmt.Errorf("cached MetaServer serving certificate is missing or expired")
 	}
@@ -244,7 +257,7 @@ func (scm *ServerCertificateManager) WaitForCertReady(ctx context.Context) error
 	return wait.PollUntilContextCancel(ctx, scm.retryInterval, true, func(context.Context) (bool, error) {
 		if err := scm.validateCurrentServingCertificate(); err != nil {
 			klog.V(4).Infof("MetaServer serving certificate is not ready: %v", err)
-			return false, nil
+			return scm.refreshCA() != nil, nil
 		}
 		return true, nil
 	})
@@ -275,44 +288,71 @@ func (scm *ServerCertificateManager) WaitForCAReady(ctx context.Context) error {
 			klog.Errorf("downloaded k8s CA is invalid, %v", err)
 			return false, nil
 		}
-		scm.remoteCASynced.Store(true)
 		return true, nil
 	})
 }
 
-// RefreshCAWhenConnected refreshes the cached CA once connectivity returns.
-// The refreshed file is used by the next MetaServer start; offline startup is
-// never delayed by this best-effort refresh.
+// RefreshCAWhenConnected retries until CloudCore provides a CA bundle that verifies
+// the current serving certificate. Offline startup does not wait for this refresh.
 func (scm *ServerCertificateManager) RefreshCAWhenConnected(ctx context.Context) error {
 	if scm.remoteCASynced.Load() {
 		return nil
 	}
 	return wait.PollUntilContextCancel(ctx, scm.retryInterval, true, func(context.Context) (bool, error) {
-		if !scm.cloudConnected() {
-			return false, nil
-		}
-		content, err := scm.fetchCA()
-		if err != nil {
-			klog.Errorf("refresh k8s CA failed, %v", err)
-			return false, nil
-		}
-		roots, err := newVerifiedCAPool(content)
-		if err != nil {
-			klog.Errorf("refreshed k8s CA is invalid, %v", err)
-			return false, nil
-		}
-		if err := scm.validateCurrentServingCertificateWithRoots(roots); err != nil {
-			klog.Warningf("Keep the cached Kubernetes CA because its replacement does not verify the current MetaServer serving certificate: %v", err)
-			return true, nil
-		}
-		if err := scm.writeCAAtomically(content); err != nil {
-			klog.Errorf("store refreshed k8s CA failed, %v", err)
-			return false, nil
-		}
-		scm.remoteCASynced.Store(true)
-		klog.Infof("Refreshed cached Kubernetes CA after CloudCore connection became available")
-		return true, nil
+		return scm.refreshCA() != nil, nil
 	})
+}
+
+// WatchCA refreshes trust on reconnect and after the serving certificate changes.
+func (scm *ServerCertificateManager) WatchCA(ctx context.Context) {
+	if err := scm.RefreshCAWhenConnected(ctx); err != nil {
+		return
+	}
+	syncedCertificate := scm.Current()
+	roots := scm.ClientCAPool()
+	if roots == nil || scm.validateServingCertificateWithRoots(syncedCertificate, roots) != nil {
+		syncedCertificate = nil
+	}
+	wait.UntilWithContext(ctx, func(context.Context) {
+		if !scm.cloudConnected() {
+			syncedCertificate = nil
+			return
+		}
+		current := scm.Current()
+		if current != nil && current != syncedCertificate {
+			if verified := scm.refreshCA(); verified != nil {
+				syncedCertificate = verified
+			}
+		}
+	}, scm.retryInterval)
+}
+
+func (scm *ServerCertificateManager) refreshCA() *tls.Certificate {
+	current := scm.Current()
+	if !scm.cloudConnected() || current == nil {
+		return nil
+	}
+	content, err := scm.fetchCA()
+	if err != nil {
+		klog.Errorf("refresh k8s CA failed: %v", err)
+		return nil
+	}
+	roots, err := newVerifiedCAPool(content)
+	if err != nil {
+		klog.Errorf("refreshed k8s CA is invalid: %v", err)
+		return nil
+	}
+	if err := scm.validateServingCertificateWithRoots(current, roots); err != nil {
+		klog.V(2).Infof("Waiting for a MetaServer serving certificate that verifies with the refreshed CA: %v", err)
+		return nil
+	}
+	if err := scm.writeCAAtomically(content); err != nil {
+		klog.Errorf("store refreshed k8s CA failed: %v", err)
+		return nil
+	}
+	scm.clientRoots.Store(roots)
+	scm.remoteCASynced.Store(true)
+	return current
 }
 
 func (scm *ServerCertificateManager) writeCAAtomically(content []byte) error {

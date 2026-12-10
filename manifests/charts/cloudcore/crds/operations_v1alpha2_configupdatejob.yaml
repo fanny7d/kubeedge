@@ -162,6 +162,11 @@ spec:
                             type: string
                         type: object
                       type: array
+                    lastActivityTime:
+                      description: LastActivityTime is when CloudCore dispatched
+                        the task or accepted its latest report.
+                      format: date-time
+                      type: string
                     nodeName:
                       description: NodeName is the name of edge node.
                       type: string

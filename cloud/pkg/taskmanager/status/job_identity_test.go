@@ -1,0 +1,174 @@
+/*
+Copyright 2026 The KubeEdge Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package status
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+
+	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
+	crdfake "github.com/kubeedge/api/client/clientset/versioned/fake"
+)
+
+func TestNodeJobStatusPreservesJobIdentityAndTimeoutForEachJob(t *testing.T) {
+	ctx := context.Background()
+	const node = "node"
+	meta := metav1.ObjectMeta{Name: "job", UID: "current-uid"}
+	reportedAt := time.Now().UTC().Format(time.RFC3339)
+	tests := []struct {
+		resource string
+		job      func(ops.NodeTaskPhase) runtime.Object
+		update   TryUpdateFun
+		action   any
+	}{
+		{
+			resource: ops.ResourceImagePrePullJob,
+			job: func(phase ops.NodeTaskPhase) runtime.Object {
+				return &ops.ImagePrePullJob{ObjectMeta: meta, Status: ops.ImagePrePullJobStatus{
+					NodeStatus: []ops.ImagePrePullNodeTaskStatus{{NodeName: node, Phase: phase}},
+				}}
+			},
+			update: tryUpdateImagePrePullJobStatus,
+			action: &ops.ImagePrePullJobActionStatus{Action: ops.ImagePrePullJobActionPull, Status: metav1.ConditionTrue, Time: reportedAt},
+		},
+		{
+			resource: ops.ResourceNodeUpgradeJob,
+			job: func(phase ops.NodeTaskPhase) runtime.Object {
+				return &ops.NodeUpgradeJob{ObjectMeta: meta, Status: ops.NodeUpgradeJobStatus{
+					NodeStatus: []ops.NodeUpgradeJobNodeTaskStatus{{NodeName: node, Phase: phase}},
+				}}
+			},
+			update: tryUpdateNodeUpgradeJobStatus,
+			action: &ops.NodeUpgradeJobActionStatus{Action: ops.NodeUpgradeJobActionUpgrade, Status: metav1.ConditionTrue, Time: reportedAt},
+		},
+		{
+			resource: ops.ResourceConfigUpdateJob,
+			job: func(phase ops.NodeTaskPhase) runtime.Object {
+				return &ops.ConfigUpdateJob{ObjectMeta: meta, Status: ops.ConfigUpdateJobStatus{
+					NodeStatus: []ops.ConfigUpdateJobNodeTaskStatus{{NodeName: node, Phase: phase}},
+				}}
+			},
+			update: tryUpdateConfigUpdateJobStatus,
+			action: &ops.ConfigUpdateJobActionStatus{Action: ops.ConfigUpdateJobActionUpdate, Status: metav1.ConditionTrue, Time: reportedAt},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.resource, func(t *testing.T) {
+			client := crdfake.NewSimpleClientset(tt.job(ops.NodeTaskPhasePending))
+			resource := ops.SchemeGroupVersion.WithResource(tt.resource + "s")
+			nodeStatus := func(object runtime.Object) (*ops.NodeTaskPhase, **metav1.Time) {
+				t.Helper()
+				switch job := object.(type) {
+				case *ops.ImagePrePullJob:
+					return &job.Status.NodeStatus[0].Phase, &job.Status.NodeStatus[0].LastActivityTime
+				case *ops.NodeUpgradeJob:
+					return &job.Status.NodeStatus[0].Phase, &job.Status.NodeStatus[0].LastActivityTime
+				case *ops.ConfigUpdateJob:
+					return &job.Status.NodeStatus[0].Phase, &job.Status.NodeStatus[0].LastActivityTime
+				default:
+					t.Fatalf("unexpected job type %T", object)
+					return nil, nil
+				}
+			}
+			requireState := func(client *crdfake.Clientset, want ops.NodeTaskPhase, withActivity bool) {
+				t.Helper()
+				object, err := client.Tracker().Get(resource, "", meta.Name)
+				require.NoError(t, err)
+				phase, activity := nodeStatus(object)
+				require.Equal(t, want, *phase)
+				require.Equal(t, withActivity, *activity != nil)
+			}
+
+			start := TryUpdateStatusOptions{
+				JobName:  meta.Name,
+				JobUID:   meta.UID,
+				NodeName: node,
+				Start:    true,
+				Phase:    ops.NodeTaskPhaseInProgress,
+			}
+			wrongJob := start
+			wrongJob.JobUID = "previous-uid"
+			require.ErrorIs(t, tt.update(ctx, client, wrongJob), errTaskNotPending)
+			requireState(client, ops.NodeTaskPhasePending, false)
+
+			require.NoError(t, tt.update(ctx, client, start))
+			requireState(client, ops.NodeTaskPhaseInProgress, true)
+			require.ErrorIs(t, tt.update(ctx, client, start), errTaskNotPending)
+			release := TryUpdateStatusOptions{
+				JobName: meta.Name, JobUID: meta.UID, NodeName: node, Phase: ops.NodeTaskPhasePending, ReleaseClaim: true,
+			}
+			require.NoError(t, tt.update(ctx, client, release))
+			requireState(client, ops.NodeTaskPhasePending, false)
+			require.NoError(t, tt.update(ctx, client, start))
+
+			result := TryUpdateStatusOptions{
+				JobName:      meta.Name,
+				JobUID:       "previous-uid",
+				NodeName:     node,
+				Phase:        ops.NodeTaskPhaseSuccessful,
+				ActionStatus: tt.action,
+			}
+			require.NoError(t, tt.update(ctx, client, result))
+			requireState(client, ops.NodeTaskPhaseInProgress, true)
+
+			result.JobUID = ""
+			require.NoError(t, tt.update(ctx, client, result))
+			requireState(client, ops.NodeTaskPhaseInProgress, true)
+
+			legacy := crdfake.NewSimpleClientset(tt.job(ops.NodeTaskPhaseInProgress))
+			require.NoError(t, tt.update(ctx, legacy, result))
+			requireState(legacy, ops.NodeTaskPhaseSuccessful, false)
+
+			// The owning replica reports new progress before the old replica attempts to time out the task.
+			progress := result
+			progress.JobUID = meta.UID
+			progress.Phase = ops.NodeTaskPhaseInProgress
+			require.NoError(t, tt.update(ctx, client, progress))
+			require.NoError(t, tt.update(ctx, client, release))
+			requireState(client, ops.NodeTaskPhaseInProgress, true)
+			timeout := TryUpdateStatusOptions{
+				JobName: meta.Name, JobUID: meta.UID, NodeName: node, Phase: ops.NodeTaskPhaseUnknown, CheckTimeout: true,
+			}
+			require.NoError(t, tt.update(ctx, client, timeout))
+			requireState(client, ops.NodeTaskPhaseInProgress, true)
+
+			object, err := client.Tracker().Get(resource, "", meta.Name)
+			require.NoError(t, err)
+			_, activity := nodeStatus(object)
+			*activity = nil // Older CRD schemas prune this field.
+			require.NoError(t, client.Tracker().Update(resource, object, ""))
+			require.NoError(t, tt.update(ctx, client, timeout))
+			requireState(client, ops.NodeTaskPhaseInProgress, false)
+
+			object, err = client.Tracker().Get(resource, "", meta.Name)
+			require.NoError(t, err)
+			_, activity = nodeStatus(object)
+			lastHour := metav1.NewTime(time.Now().Add(-time.Hour))
+			*activity = &lastHour
+			require.NoError(t, client.Tracker().Update(resource, object, ""))
+			require.NoError(t, tt.update(ctx, client, timeout))
+			result.JobUID = meta.UID
+			require.NoError(t, tt.update(ctx, client, result))
+			requireState(client, ops.NodeTaskPhaseUnknown, true)
+		})
+	}
+}

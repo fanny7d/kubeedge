@@ -17,34 +17,21 @@ limitations under the License.
 package executor
 
 import (
-	"sync/atomic"
+	"context"
 	"testing"
-	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPool(t *testing.T) {
-	var count atomic.Int32
-	var finish bool
-	p := NewPool(2)
-	go func() {
-		for {
-			if finish {
-				break
-			}
-			if count.Load() == 2 {
-				count.Store(0)
-				p.Release()
-				p.Release()
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-	}()
+	pool := NewPool(1)
+	require.True(t, pool.Acquire(context.Background()))
 
-	for i := 0; i < 10; i++ {
-		p.Acquire()
-		t.Logf("acquire %d", i)
-		count.Add(1)
-	}
-	finish = true
-	time.Sleep(1 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, pool.Acquire(ctx))
+
+	pool.Release()
+	require.True(t, pool.Acquire(context.Background()))
+	pool.Release()
 }

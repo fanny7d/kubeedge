@@ -233,6 +233,14 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, msg *beehivemodel.
 	if msg.GetResourceVersion() == "" && !isDeleteMessage(msg) {
 		return
 	}
+	resourceType, _ := messagelayer.GetResourceType(*msg)
+	isVersionedPolicy := resourceType == beehivemodel.ResourceTypeSaAccess && msg.GetResourceVersion() != ""
+
+	// Persist policy revocations even if the controller and edge session are
+	// on different replicas, or the original delivery record is missing.
+	if isVersionedPolicy && isDeleteMessage(msg) && msg.GetSource() == modules.PolicyControllerModuleName {
+		md.shouldEnqueueResource(nodeID, msg)
+	}
 
 	nodeMessagePool := md.getActiveNodeMessagePool(nodeID)
 	if nodeMessagePool == nil {
@@ -256,13 +264,30 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, msg *beehivemodel.
 	shouldEnqueue := false
 	defer func() {
 		if shouldEnqueue {
-			if err := nodeStore.Add(msg); err != nil {
+			if err := nodeMessagePool.AddAckMessage(msg); err != nil {
 				klog.Errorf("fail to add message %v nodeStore, err: %v", msg, err)
 				return
 			}
 			nodeQueue.Add(messageKey)
 		}
 	}()
+
+	if isVersionedPolicy && isDeleteMessage(msg) {
+		namespace, _ := messagelayer.GetNamespace(*msg)
+		record, err := md.objectSyncLister.ObjectSyncs(namespace).Get(synccontroller.BuildObjectSyncName(nodeID, messageKey))
+		if err == nil && record.Status.ObjectResourceVersion != "" &&
+			synccontroller.CompareResourceVersion(record.Status.ObjectResourceVersion, msg.GetResourceVersion()) > 0 {
+			return
+		}
+	}
+	if item, exists, _ := nodeStore.GetByKey(messageKey); isVersionedPolicy && exists {
+		queued := item.(*beehivemodel.Message)
+		if queued.GetResourceVersion() != "" {
+			order := synccontroller.CompareResourceVersion(msg.GetResourceVersion(), queued.GetResourceVersion())
+			shouldEnqueue = order > 0 || (order == 0 && isDeleteMessage(msg) && !isDeleteMessage(queued))
+			return
+		}
+	}
 
 	// If the message operation is delete, force to sync the resource message
 	// If the message operation is response, force to sync the resource message,

@@ -17,74 +17,36 @@ limitations under the License.
 package upstream
 
 import (
-	"reflect"
+	"context"
+	"errors"
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
 func TestNodeUpgradeJobUpdateNodeTaskStatus(t *testing.T) {
-	var (
-		jobName  = "test-job"
-		nodeNmae = "node1"
-	)
-	t.Run("final action successful", func(t *testing.T) {
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		gomonkey.ApplyFunc(status.GetNodeUpgradeJobStatusUpdater, func() *status.StatusUpdater {
-			return &status.StatusUpdater{}
-		})
-		gomonkey.ApplyMethodFunc(reflect.TypeOf(&status.StatusUpdater{}), "UpdateStatus",
-			func(opts status.UpdateStatusOptions) {
-				act, ok := opts.ActionStatus.(*operationsv1alpha2.NodeUpgradeJobActionStatus)
-				require.True(t, ok)
-				assert.Equal(t, operationsv1alpha2.NodeUpgradeJobActionUpgrade, act.Action)
-				assert.Equal(t, operationsv1alpha2.NodeTaskPhaseSuccessful, opts.Phase)
-				assert.Equal(t, jobName, opts.JobName)
-				assert.Equal(t, nodeNmae, opts.NodeName)
-				require.NotNil(t, opts.Callback)
-				opts.Callback(nil)
-			})
-
-		handler := &NodeUpgradeJobHandler{}
-		err := handler.UpdateNodeTaskStatus(jobName, nodeNmae, true, taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.NodeUpgradeJobActionUpgrade),
-			Succ:   true,
-		})
-		require.NoError(t, err)
+	updateError := errors.New("status update failed")
+	handler := &NodeUpgradeJobHandler{
+		updateStatus: func(_ context.Context, opts status.TryUpdateStatusOptions) error {
+			require.Equal(t, "test-job", opts.JobName)
+			require.EqualValues(t, "job-uid", opts.JobUID)
+			require.Equal(t, "node1", opts.NodeName)
+			require.Equal(t, ops.NodeTaskPhaseFailure, opts.Phase)
+			require.Equal(t, "rollback failed", opts.Reason)
+			action := opts.ActionStatus.(*ops.NodeUpgradeJobActionStatus)
+			require.Equal(t, ops.NodeUpgradeJobActionRollBack, action.Action)
+			require.Equal(t, metav1.ConditionFalse, action.Status)
+			return updateError
+		},
+	}
+	err := handler.UpdateNodeTaskStatus(context.Background(), "test-job", "node1", "job-uid", true, taskmsg.UpstreamMessage{
+		Action: string(ops.NodeUpgradeJobActionRollBack),
+		Reason: "rollback failed",
 	})
-
-	t.Run("final action failed", func(t *testing.T) {
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		gomonkey.ApplyFunc(status.GetNodeUpgradeJobStatusUpdater, func() *status.StatusUpdater {
-			return &status.StatusUpdater{}
-		})
-		gomonkey.ApplyMethodFunc(reflect.TypeOf(&status.StatusUpdater{}), "UpdateStatus",
-			func(opts status.UpdateStatusOptions) {
-				act, ok := opts.ActionStatus.(*operationsv1alpha2.NodeUpgradeJobActionStatus)
-				require.True(t, ok)
-				assert.Equal(t, operationsv1alpha2.NodeUpgradeJobActionRollBack, act.Action)
-				assert.Equal(t, operationsv1alpha2.NodeTaskPhaseFailure, opts.Phase)
-				assert.Equal(t, jobName, opts.JobName)
-				assert.Equal(t, nodeNmae, opts.NodeName)
-				require.NotNil(t, opts.Callback)
-				opts.Callback(nil)
-			})
-
-		handler := &NodeUpgradeJobHandler{}
-		err := handler.UpdateNodeTaskStatus(jobName, nodeNmae, true, taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.NodeUpgradeJobActionRollBack),
-			Succ:   false,
-		})
-		require.NoError(t, err)
-	})
+	require.ErrorIs(t, err, updateError)
 }

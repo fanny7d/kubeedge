@@ -17,12 +17,12 @@ limitations under the License.
 package upstream
 
 import (
-	"reflect"
+	"context"
+	"errors"
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
@@ -30,61 +30,61 @@ import (
 )
 
 func TestImagePrePullJobUpdateNodeTaskStatus(t *testing.T) {
-	var (
-		jobName  = "test-job"
-		nodeNmae = "node1"
-	)
-	t.Run("final action successful", func(t *testing.T) {
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
+	const jobName = "test-job"
+	const nodeName = "node1"
+	updateErr := errors.New("status update failed")
+	tests := []struct {
+		name          string
+		success       bool
+		reason        string
+		phase         operationsv1alpha2.NodeTaskPhase
+		actionStatus  metav1.ConditionStatus
+		callbackError error
+	}{
+		{
+			name:         "successful final action",
+			success:      true,
+			phase:        operationsv1alpha2.NodeTaskPhaseSuccessful,
+			actionStatus: metav1.ConditionTrue,
+		},
+		{
+			name:         "failed final action preserves the reason",
+			reason:       "failed to read registry credentials",
+			phase:        operationsv1alpha2.NodeTaskPhaseFailure,
+			actionStatus: metav1.ConditionFalse,
+		},
+		{
+			name:          "returns a status update error",
+			success:       true,
+			phase:         operationsv1alpha2.NodeTaskPhaseSuccessful,
+			actionStatus:  metav1.ConditionTrue,
+			callbackError: updateErr,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := &ImagePrePullJobHandler{
+				updateStatus: func(_ context.Context, opts status.TryUpdateStatusOptions) error {
+					require.Equal(t, jobName, opts.JobName)
+					require.EqualValues(t, "job-uid", opts.JobUID)
+					require.Equal(t, nodeName, opts.NodeName)
+					require.Equal(t, tt.phase, opts.Phase)
+					require.Equal(t, tt.reason, opts.Reason)
+					action, ok := opts.ActionStatus.(*operationsv1alpha2.ImagePrePullJobActionStatus)
+					require.True(t, ok)
+					require.Equal(t, operationsv1alpha2.ImagePrePullJobActionPull, action.Action)
+					require.Equal(t, tt.actionStatus, action.Status)
+					require.Equal(t, tt.reason, action.Reason)
+					return tt.callbackError
+				},
+			}
 
-		gomonkey.ApplyFunc(status.GetImagePrePullJobStatusUpdater, func() *status.StatusUpdater {
-			return &status.StatusUpdater{}
-		})
-		gomonkey.ApplyMethodFunc(reflect.TypeOf(&status.StatusUpdater{}), "UpdateStatus",
-			func(opts status.UpdateStatusOptions) {
-				act, ok := opts.ActionStatus.(*operationsv1alpha2.ImagePrePullJobActionStatus)
-				require.True(t, ok)
-				assert.Equal(t, operationsv1alpha2.ImagePrePullJobActionPull, act.Action)
-				assert.Equal(t, operationsv1alpha2.NodeTaskPhaseSuccessful, opts.Phase)
-				assert.Equal(t, jobName, opts.JobName)
-				assert.Equal(t, nodeNmae, opts.NodeName)
-				require.NotNil(t, opts.Callback)
-				opts.Callback(nil)
+			err := handler.UpdateNodeTaskStatus(context.Background(), jobName, nodeName, "job-uid", true, taskmsg.UpstreamMessage{
+				Action: string(operationsv1alpha2.ImagePrePullJobActionPull),
+				Succ:   tt.success,
+				Reason: tt.reason,
 			})
-
-		handler := &ImagePrePullJobHandler{}
-		err := handler.UpdateNodeTaskStatus(jobName, nodeNmae, true, taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.ImagePrePullJobActionPull),
-			Succ:   true,
+			require.ErrorIs(t, err, tt.callbackError)
 		})
-		require.NoError(t, err)
-	})
-
-	t.Run("final action failed", func(t *testing.T) {
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		gomonkey.ApplyFunc(status.GetImagePrePullJobStatusUpdater, func() *status.StatusUpdater {
-			return &status.StatusUpdater{}
-		})
-		gomonkey.ApplyMethodFunc(reflect.TypeOf(&status.StatusUpdater{}), "UpdateStatus",
-			func(opts status.UpdateStatusOptions) {
-				act, ok := opts.ActionStatus.(*operationsv1alpha2.ImagePrePullJobActionStatus)
-				require.True(t, ok)
-				assert.Equal(t, operationsv1alpha2.ImagePrePullJobActionPull, act.Action)
-				assert.Equal(t, operationsv1alpha2.NodeTaskPhaseFailure, opts.Phase)
-				assert.Equal(t, jobName, opts.JobName)
-				assert.Equal(t, nodeNmae, opts.NodeName)
-				require.NotNil(t, opts.Callback)
-				opts.Callback(nil)
-			})
-
-		handler := &ImagePrePullJobHandler{}
-		err := handler.UpdateNodeTaskStatus(jobName, nodeNmae, true, taskmsg.UpstreamMessage{
-			Action: string(operationsv1alpha2.ImagePrePullJobActionPull),
-			Succ:   false,
-		})
-		require.NoError(t, err)
-	})
+	}
 }

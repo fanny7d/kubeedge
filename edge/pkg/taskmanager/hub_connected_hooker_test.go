@@ -35,7 +35,7 @@ import (
 
 func TestReportUpgradeStatus(t *testing.T) {
 	var (
-		jobName  = "test-job"
+		jobName  = taskmsg.JobReference("test-job", "current-uid")
 		nodeName = "test-node"
 		ctx      = context.Background()
 	)
@@ -52,8 +52,10 @@ func TestReportUpgradeStatus(t *testing.T) {
 		func() (string, string, *operationsv1alpha2.NodeUpgradeJobSpec, error) {
 			return jobName, nodeName, nil, nil
 		})
-	globpatches.ApplyMethodFunc(reflect.TypeOf((*dbclient.Upgrade)(nil)), "Delete",
-		func() error {
+	globpatches.ApplyMethodFunc(reflect.TypeOf((*dbclient.Upgrade)(nil)), "DeleteJob",
+		func(jobRef, node string) error {
+			assert.Equal(t, jobName, jobRef)
+			assert.Equal(t, nodeName, node)
 			return nil
 		})
 
@@ -145,10 +147,11 @@ func TestReportUpgradeStatus(t *testing.T) {
 			runActionCalled    bool
 		)
 		reporterInfo := upgradeedge.JSONReporterInfo{
-			EventType:   upgradeedge.EventTypeRollback,
-			Success:     false,
-			FromVersion: "v1.21.0",
-			ToVersion:   "v1.20.0",
+			EventType:    upgradeedge.EventTypeRollback,
+			Success:      false,
+			FromVersion:  "v1.21.0",
+			ToVersion:    "v1.20.0",
+			JobReference: jobName,
 		}
 
 		patches := gomonkey.NewPatches()

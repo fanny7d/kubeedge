@@ -29,7 +29,7 @@ import (
 
 func TestTryUpdateImagePrePullJobStatus(t *testing.T) {
 	ctx := context.TODO()
-	cli := crdfake.NewSimpleClientset(&operationsv1alpha2.ImagePrePullJob{
+	object := &operationsv1alpha2.ImagePrePullJob{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-job1",
 		},
@@ -41,7 +41,8 @@ func TestTryUpdateImagePrePullJobStatus(t *testing.T) {
 				},
 			},
 		},
-	})
+	}
+	cli := crdfake.NewSimpleClientset(object)
 
 	t.Run("failed to get not exists job", func(t *testing.T) {
 		err := tryUpdateImagePrePullJobStatus(ctx, cli, TryUpdateStatusOptions{
@@ -71,6 +72,23 @@ func TestTryUpdateImagePrePullJobStatus(t *testing.T) {
 		require.ErrorContains(t, err, "invalid image pre-pull action status type v1alpha2.ImagePrePullJobActionStatus")
 	})
 
+	t.Run("keeps the reason when a task fails before pulling", func(t *testing.T) {
+		cli := crdfake.NewSimpleClientset(object.DeepCopy())
+		const reason = "failed to send message to edge"
+		err := tryUpdateImagePrePullJobStatus(ctx, cli, TryUpdateStatusOptions{
+			JobName:  "test-job1",
+			NodeName: "node1",
+			Phase:    operationsv1alpha2.NodeTaskPhaseFailure,
+			Reason:   reason,
+		})
+		require.NoError(t, err)
+		job, err := cli.OperationsV1alpha2().ImagePrePullJobs().Get(ctx, "test-job1", metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, operationsv1alpha2.NodeTaskPhaseFailure, job.Status.NodeStatus[0].Phase)
+		require.Equal(t, reason, job.Status.NodeStatus[0].Reason)
+		require.Empty(t, job.Status.NodeStatus[0].ActionFlow)
+	})
+
 	t.Run("update job status successfully", func(t *testing.T) {
 		err := tryUpdateImagePrePullJobStatus(ctx, cli, TryUpdateStatusOptions{
 			JobName:  "test-job1",
@@ -84,10 +102,19 @@ func TestTryUpdateImagePrePullJobStatus(t *testing.T) {
 			ExtendInfo: `[{"image":"nginx:latest","status":"True"}]`,
 		})
 		require.NoError(t, err)
+
+		// A short or cached pull may finish before the dispatch status is written.
+		require.NoError(t, tryUpdateImagePrePullJobStatus(ctx, cli, TryUpdateStatusOptions{
+			JobName:  "test-job1",
+			NodeName: "node1",
+			Phase:    operationsv1alpha2.NodeTaskPhaseInProgress,
+		}))
+
 		job, err := cli.OperationsV1alpha2().ImagePrePullJobs().
 			Get(ctx, "test-job1", metav1.GetOptions{})
 		require.NoError(t, err)
 		require.Equal(t, operationsv1alpha2.NodeTaskPhaseSuccessful, job.Status.NodeStatus[0].Phase)
+		require.Empty(t, job.Status.NodeStatus[0].Reason)
 
 		require.Len(t, job.Status.NodeStatus[0].ImageStatus, 1)
 		imageStatus := job.Status.NodeStatus[0].ImageStatus[0]

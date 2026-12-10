@@ -5,12 +5,32 @@ Visit https://github.com/kubeedge/kubeedge for more information.
 ## Install examples
 
 ```
-helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-namespace -f ./cloudcore/values.yaml --set cloudCore.modules.cloudHub.advertiseAddress[0]=192.168.88.6
+helm install cloudcore ./cloudcore --namespace kubeedge --create-namespace -f ./cloudcore/values.yaml --set cloudCore.modules.cloudHub.advertiseAddress[0]=192.168.88.6
 ```
 
 > Note that the parameter `cloudCore.modules.cloudHub.advertiseAddress` is indispensable to start the KubeEdge cloudcore component on the cloud side.
 
 > Add `--dry-run` if only for testing purposes.
+
+## Upgrading an existing release
+
+Helm installs files from `crds/` on a new installation. Before upgrading an
+existing release, apply the three node job CRDs so the API server retains
+`status.nodeStatus[].lastActivityTime`:
+
+```sh
+kubectl apply --server-side \
+  -f ./cloudcore/crds/operations_v1alpha2_configupdatejob.yaml \
+  -f ./cloudcore/crds/operations_v1alpha2_imageprepulljob.yaml \
+  -f ./cloudcore/crds/operations_v1alpha2_nodeupgradejob.yaml
+helm upgrade cloudcore ./cloudcore --namespace kubeedge -f ./cloudcore-overrides.yaml
+```
+
+Use your deployment's existing overrides in place of `cloudcore-overrides.yaml`.
+For the bundled controller-manager image, remove older overrides for two
+replicas or set `controllerManager.replicaCount=1` and
+`controllerManager.strategy.type=Recreate`. Configure additional replicas only
+when using an image that enables leader election.
 
 ## Custom Values
 

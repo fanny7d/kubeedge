@@ -17,7 +17,12 @@ limitations under the License.
 package wrap
 
 import (
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
 )
 
@@ -69,6 +74,14 @@ func NewImagePrepullJob(obj *operationsv1alpha2.ImagePrePullJob) *ImagePrePullJo
 
 func (job ImagePrePullJob) Name() string {
 	return job.Obj.Name
+}
+
+func (job ImagePrePullJob) UID() types.UID {
+	return job.Obj.UID
+}
+
+func (job ImagePrePullJob) Timeout() time.Duration {
+	return nodetask.Timeout(job.Obj.Spec.ImagePrePullTemplate.TimeoutSeconds)
 }
 
 func (job ImagePrePullJob) ResourceType() string {

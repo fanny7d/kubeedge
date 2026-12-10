@@ -26,9 +26,7 @@ import (
 
 	"github.com/avast/retry-go"
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	klog "k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
@@ -106,6 +104,11 @@ func (h *imagePrePullJobActionHandler) pullImages(
 		resp.err = fmt.Errorf("failed to conv spec to ImagePrePullJobSpec, actual type %T", specser.GetSpec())
 		return resp
 	}
+	retryTimes := spec.ImagePrePullTemplate.RetryTimes
+	if retryTimes < 0 {
+		resp.err = fmt.Errorf("retryTimes must be non-negative, got %d", retryTimes)
+		return resp
+	}
 	var imageStatus []operationsv1alpha2.ImageStatus
 	err := retry.Do(
 		func() error {
@@ -113,9 +116,10 @@ func (h *imagePrePullJobActionHandler) pullImages(
 			imageStatus, err = h.tryPullImage(ctx, spec)
 			return err
 		},
+		retry.Context(ctx),
 		retry.Delay(retryDelay),
 		// Indicates the total number of times the function is called
-		retry.Attempts(uint(spec.ImagePrePullTemplate.RetryTimes)+1),
+		retry.Attempts(uint(retryTimes)+1),
 		retry.DelayType(retry.FixedDelay),
 		retry.LastErrorOnly(true))
 	if err != nil {
@@ -136,7 +140,7 @@ func (imagePrePullJobActionHandler) tryPullImage(
 	if err != nil {
 		return nil, err
 	}
-	var authcfg runtimeapi.AuthConfig
+	var auth *image.PullSecretAuth
 	if imgsec := spec.ImagePrePullTemplate.ImageSecret; imgsec != "" {
 		named := strings.Split(imgsec, constants.ResourceSep)
 		if len(named) != 2 {
@@ -147,8 +151,9 @@ func (imagePrePullJobActionHandler) tryPullImage(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get secret %s/%s, err: %v", named[0], named[1], err)
 		}
-		if err := json.Unmarshal(secret.Data[corev1.DockerConfigJsonKey], &authcfg); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal secret %s/%s to auth config, err: %v",
+		auth, err = image.NewPullSecretAuth(secret)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read registry credentials from secret %s/%s: %w",
 				named[0], named[1], err)
 		}
 	}
@@ -156,7 +161,7 @@ func (imagePrePullJobActionHandler) tryPullImage(
 	var hasError bool
 	for _, image := range spec.ImagePrePullTemplate.Images {
 		st := operationsv1alpha2.ImageStatus{Image: image}
-		if err := imgrt.PullImage(ctx, image, &authcfg, nil); err != nil {
+		if err := auth.PullImage(ctx, imgrt, image); err != nil {
 			hasError = true
 			st.Status = metav1.ConditionFalse
 			st.Reason = err.Error()

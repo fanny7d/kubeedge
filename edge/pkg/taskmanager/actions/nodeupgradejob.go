@@ -84,7 +84,7 @@ type nodeUpgradeJobActionHandler struct {
 
 func (nodeUpgradeJobActionHandler) preRun(
 	_ctx context.Context,
-	jobname, nodename, _action string,
+	jobname, nodename, action string,
 	specser SpecSerializer,
 ) error {
 	spec, ok := specser.GetSpec().(*operationsv1alpha2.NodeUpgradeJobSpec)
@@ -92,6 +92,17 @@ func (nodeUpgradeJobActionHandler) preRun(
 		return fmt.Errorf("failed to conv spec to NodeUpgradeJobSpec, actual type %T", specser.GetSpec())
 	}
 	upgradeDao := dbclient.NewUpgrade()
+	if action == string(operationsv1alpha2.NodeUpgradeJobActionBackUp) ||
+		action == string(operationsv1alpha2.NodeUpgradeJobActionRollBack) {
+		currentJob, currentNode, _, err := upgradeDao.Get()
+		if err != nil {
+			return err
+		}
+		if currentJob != jobname || currentNode != nodename {
+			return fmt.Errorf("saved node upgrade no longer belongs to job %q", jobname)
+		}
+		return nil
+	}
 	if err := upgradeDao.Save(jobname, nodename, spec); err != nil {
 		return err
 	}
@@ -100,14 +111,14 @@ func (nodeUpgradeJobActionHandler) preRun(
 
 func (nodeUpgradeJobActionHandler) postRun(
 	_ctx context.Context,
-	_jobname, _nodename, _action string,
+	jobname, nodename, _action string,
 	_specser SpecSerializer,
 ) error {
 	// Since the keadm upgrade / rollback command is asynchronous, so this method can not be executed now.
 	// When obtaining the task report in the taskmanager module, it is also necessary to determine whether
 	// to delete the record in the meta_v2 table(hub_connected_hooker.go).
 	upgradeDao := dbclient.NewUpgrade()
-	if err := upgradeDao.Delete(); err != nil {
+	if err := upgradeDao.DeleteJob(jobname, nodename); err != nil {
 		return err
 	}
 	return nil
@@ -210,12 +221,13 @@ func (nodeUpgradeJobActionHandler) waitingConfirmation(
 
 func (h *nodeUpgradeJobActionHandler) backup(
 	_ctx context.Context,
-	_jobname, _nodename string,
+	jobname, _nodename string,
 	_specser SpecSerializer,
 ) ActionResponse {
 	resp := new(nodeUpgradeJobActionResponse)
 	cmdline := "keadm backup edge"
 	cmd := execs.NewCommand(cmdline)
+	setUpgradeJobReference(cmd.Cmd, jobname)
 	h.logger.V(2).Info("run backup cmd", "cmd", cmdline)
 	if err := cmd.Exec(); err != nil {
 		resp.err = err
@@ -226,6 +238,10 @@ func (h *nodeUpgradeJobActionHandler) backup(
 	info, err := upgradeedge.ParseJSONReporterInfo()
 	if err != nil {
 		resp.err = err
+		return resp
+	}
+	if !info.MatchesJob(jobname) {
+		resp.err = fmt.Errorf("backup result belongs to a different node upgrade job")
 		return resp
 	}
 	if err := upgradeedge.RemoveJSONReporterInfo(); err != nil {
@@ -242,7 +258,7 @@ func (h *nodeUpgradeJobActionHandler) backup(
 
 func (h *nodeUpgradeJobActionHandler) upgrade(
 	_ctx context.Context,
-	_jobname, _nodename string,
+	jobname, _nodename string,
 	specser SpecSerializer,
 ) ActionResponse {
 	resp := new(nodeUpgradeJobActionResponse)
@@ -274,6 +290,7 @@ func (h *nodeUpgradeJobActionHandler) upgrade(
 	args := buildNodeUpgradeJobCommandArgs(spec)
 
 	cmd := exec.Command("keadm", args...)
+	setUpgradeJobReference(cmd, jobname)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	h.logger.V(2).Info("run upgrade cmd", "cmd", "keadm", "args", args)
@@ -305,16 +322,23 @@ func buildNodeUpgradeJobCommandArgs(spec *operationsv1alpha2.NodeUpgradeJobSpec)
 
 func (h *nodeUpgradeJobActionHandler) rollback(
 	_ctx context.Context,
-	_jobname, _nodename string,
+	jobname, _nodename string,
 	specser SpecSerializer,
 ) ActionResponse {
 	resp := new(nodeUpgradeJobActionResponse)
 	// Roll back to the previous version
 	cmdline := "keadm rollback edge >> /tmp/keadm.log 2>&1"
 	cmd := execs.NewCommand(cmdline)
+	setUpgradeJobReference(cmd.Cmd, jobname)
 	h.logger.V(2).Info("run rollback cmd", "cmd", cmdline)
 	resp.err = cmd.Exec()
 	return resp
+}
+
+func setUpgradeJobReference(cmd *exec.Cmd, jobname string) {
+	if jobname != "" {
+		cmd.Env = append(cmd.Environ(), upgradeedge.JobReferenceEnv+"="+jobname)
+	}
 }
 
 func (nodeUpgradeJobActionHandler) getSpecSerializer(specData []byte) (SpecSerializer, error) {
@@ -336,9 +360,9 @@ func (nodeUpgradeJobActionHandler) reportActionStatus(jobname, nodename, action 
 	}
 	var extend string
 	if resp, ok := resp.(*nodeUpgradeJobActionResponse); ok &&
-		action == string(operationsv1alpha2.NodeUpgradeJobActionBackUp) ||
-		action == string(operationsv1alpha2.NodeUpgradeJobActionUpgrade) ||
-		action == string(operationsv1alpha2.NodeUpgradeJobActionRollBack) {
+		(action == string(operationsv1alpha2.NodeUpgradeJobActionBackUp) ||
+			action == string(operationsv1alpha2.NodeUpgradeJobActionUpgrade) ||
+			action == string(operationsv1alpha2.NodeUpgradeJobActionRollBack)) {
 		extend = taskmsg.FormatNodeUpgradeJobExtend(resp.FromVersion, resp.ToVersion)
 	}
 	body := taskmsg.UpstreamMessage{

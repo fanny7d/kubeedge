@@ -18,6 +18,7 @@ package nodetask
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -69,17 +70,42 @@ func TestTimeoutJob(t *testing.T) {
 		assert.Equal(t, 0, fakeHandler.called["CheckTimeout"])
 	})
 
-	t.Run("wait for call ChackTimeout method", func(t *testing.T) {
-		fakeHandler := &fakeReconcileHandler{}
-		job := &TimeoutJob[operationsv1alpha2.ImagePrePullJob]{
-			nodeJobName: "test-job",
-			handler:     fakeHandler,
-			ticker:      time.NewTicker(1 * time.Second),
+	t.Run("retries failed checks and exits on stop", func(t *testing.T) {
+		handler := &failingTimeoutHandler{checks: make(chan struct{}, 2)}
+		job := NewTimeoutJob("test-job", handler)
+		t.Cleanup(func() { job.Stop(ctx) })
+		job.ticker.Reset(5 * time.Millisecond)
+		finished := make(chan struct{})
+		go func() {
+			job.Run(ctx)
+			close(finished)
+		}()
+		for i := 0; i < 2; i++ {
+			select {
+			case <-handler.checks:
+			case <-time.After(time.Second):
+				t.Fatal("timeout worker did not retry the check")
+			}
 		}
-		go job.Run(ctx)
-		time.Sleep(1200 * time.Millisecond)
 		job.Stop(ctx)
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Fatal("timeout worker did not exit")
+		}
 		assert.True(t, job.IsStopped())
-		assert.Equal(t, 1, fakeHandler.called["CheckTimeout"])
 	})
+}
+
+type failingTimeoutHandler struct {
+	fakeReconcileHandler
+	checks chan struct{}
+}
+
+func (h *failingTimeoutHandler) CheckTimeout(_ context.Context, _ string) error {
+	select {
+	case h.checks <- struct{}{}:
+	default:
+	}
+	return errors.New("temporary status update error")
 }

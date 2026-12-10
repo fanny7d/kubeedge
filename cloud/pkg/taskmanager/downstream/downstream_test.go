@@ -18,95 +18,149 @@ package downstream
 
 import (
 	"context"
-	"sync"
+	"errors"
 	"testing"
+	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
-	"github.com/go-logr/logr"
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
-	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
-	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub"
-	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
+	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
+	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
-func TestWatchJobDownstream(t *testing.T) {
-	t.Run("executor created, execution ignored", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.TODO())
-		defer cancel()
+func TestWatchJobDownstreamStopsOnClosedChannel(t *testing.T) {
+	queue := make(chan wrap.NodeJob)
+	close(queue)
+	finished := make(chan struct{})
+	go func() {
+		watchJobDownstream(context.Background(), &ImagePrePullJobHandler{downstreamChan: queue})
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("downstream watcher did not stop")
+	}
+}
 
-		logger := klog.Background()
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		patches.ApplyFunc(executor.NewNodeTaskExecutor, func(
-			_ctx context.Context,
-			_job wrap.NodeJob,
-			_updateFun executor.UpdateNodeTaskStatus,
-		) (*executor.NodeTaskExecutor, bool, error) {
-			return &executor.NodeTaskExecutor{}, true, nil
-		})
-		// Indicates that the print ignore log is called.
-		patches.ApplyMethodFunc(logr.Logger{}, "Info", func(msg string, _keysAndValues ...any) {
-			assert.Equal(t, "node task executor is already running, ignore it", msg)
-			wg.Done()
-		})
-
-		downChan := make(chan wrap.NodeJob)
-		handler := &ImagePrePullJobHandler{
-			logger:         logger,
-			downstreamChan: downChan,
-		}
-		go watchJobDownstream(ctx, handler)
-
-		downChan <- wrap.ImagePrePullJob{
-			Obj: &operationsv1alpha2.ImagePrePullJob{},
-		}
-		wg.Wait()
-	})
-
-	t.Run("run executor successful", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.TODO())
-		defer cancel()
-
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-
-		patches.ApplyFunc(executor.NewNodeTaskExecutor, func(
-			_ctx context.Context,
-			_job wrap.NodeJob,
-			_updateFun executor.UpdateNodeTaskStatus,
-		) (*executor.NodeTaskExecutor, bool, error) {
-			return &executor.NodeTaskExecutor{}, false, nil
-		})
-		patches.ApplyFunc(cloudhub.GetSessionManager, func() (*session.Manager, error) {
-			return &session.Manager{}, nil
-		})
-		// Indicates that execute function is called.
-		patches.ApplyMethodFunc(&executor.NodeTaskExecutor{}, "Execute",
-			func(_ctx context.Context, _connectedNodes []string) {
-				wg.Done()
+func TestOnDeleteInterruptsOnlyMatchingJob(t *testing.T) {
+	tests := []struct {
+		resource string
+		handler  DownstreamHandler
+		job      func(meta metav1.ObjectMeta) any
+	}{
+		{
+			ops.ResourceImagePrePullJob, &ImagePrePullJobHandler{logger: klog.Background()},
+			func(meta metav1.ObjectMeta) any { return &ops.ImagePrePullJob{ObjectMeta: meta} },
+		},
+		{
+			ops.ResourceNodeUpgradeJob, &NodeUpgradeJobHandler{logger: klog.Background()},
+			func(meta metav1.ObjectMeta) any { return &ops.NodeUpgradeJob{ObjectMeta: meta} },
+		},
+		{
+			ops.ResourceConfigUpdateJob, &ConfigUpdateJobHandler{logger: klog.Background()},
+			func(meta metav1.ObjectMeta) any { return &ops.ConfigUpdateJob{ObjectMeta: meta} },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.resource, func(t *testing.T) {
+			previous, found := downstreamHandlers[tt.resource]
+			downstreamHandlers[tt.resource] = tt.handler
+			t.Cleanup(func() {
+				if found {
+					downstreamHandlers[tt.resource] = previous
+				} else {
+					delete(downstreamHandlers, tt.resource)
+				}
 			})
 
-		downChan := make(chan wrap.NodeJob)
-		handler := &ImagePrePullJobHandler{
-			logger:         klog.Background(),
-			downstreamChan: downChan,
-		}
-		go watchJobDownstream(ctx, handler)
+			const name = "recreated-job"
+			register := func(uid types.UID) (any, *executor.NodeTaskExecutor) {
+				object := tt.job(metav1.ObjectMeta{Name: name, UID: uid})
+				job, err := wrap.WithEventObj(object)
+				require.NoError(t, err)
+				exec, loaded, err := executor.NewNodeTaskExecutor(context.Background(), job, nil, nil)
+				require.NoError(t, err)
+				require.False(t, loaded)
+				t.Cleanup(exec.Interrupt)
+				return object, exec
+			}
 
-		downChan <- wrap.ImagePrePullJob{
-			Obj: &operationsv1alpha2.ImagePrePullJob{},
+			old, _ := register("old-uid")
+			_, current := register("new-uid")
+			handler := NewNodeJobEventHandler(klog.Background(), nil)
+			handler.OnDelete(cache.DeletedFinalStateUnknown{Key: name, Obj: old})
+
+			_, err := executor.GetExecutor(tt.resource, taskmsg.JobReference(name, "old-uid"))
+			require.ErrorIs(t, err, executor.ErrExecutorNotExists)
+			active, err := executor.GetExecutor(tt.resource, taskmsg.JobReference(name, "new-uid"))
+			require.NoError(t, err)
+			require.Same(t, current, active)
+		})
+	}
+}
+
+type pendingJobTestHandler struct {
+	*ImagePrePullJobHandler
+	claims chan string
+}
+
+func (handler *pendingJobTestHandler) UpdateNodeTaskStatus(_ context.Context, _ wrap.NodeJob, task wrap.NodeJobTask) error {
+	handler.claims <- task.NodeName()
+	return errors.New("test stops before sending to edge")
+}
+
+func TestRetryPendingJobsDispatchesAfterSessionReturns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := &pendingJobTestHandler{
+		ImagePrePullJobHandler: &ImagePrePullJobHandler{logger: klog.Background()},
+		claims:                 make(chan string, 1),
+	}
+	previous, found := downstreamHandlers[ops.ResourceImagePrePullJob]
+	downstreamHandlers[ops.ResourceImagePrePullJob] = handler
+	t.Cleanup(func() {
+		if found {
+			downstreamHandlers[ops.ResourceImagePrePullJob] = previous
+		} else {
+			delete(downstreamHandlers, ops.ResourceImagePrePullJob)
 		}
-		wg.Wait()
 	})
+
+	job := &ops.ImagePrePullJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "reconnect-job", UID: "reconnect-uid"},
+		Status: ops.ImagePrePullJobStatus{
+			Phase: ops.JobPhaseInProgress,
+			NodeStatus: []ops.ImagePrePullNodeTaskStatus{
+				{NodeName: "returning-node", Phase: ops.NodeTaskPhasePending},
+				{NodeName: "online-node", Phase: ops.NodeTaskPhaseSuccessful},
+			},
+		},
+	}
+	reference := taskmsg.JobReference(job.Name, job.UID)
+	objects := []any{job}
+	retryPendingJobs(ctx, objects, []string{"online-node"}, nil)
+	_, err := executor.GetExecutor(ops.ResourceImagePrePullJob, reference)
+	require.ErrorIs(t, err, executor.ErrExecutorNotExists)
+	require.Empty(t, handler.claims)
+
+	// The informer object did not change between scans. Only the local session returned.
+	retryPendingJobs(ctx, objects, []string{"online-node", "returning-node"}, nil)
+	select {
+	case node := <-handler.claims:
+		require.Equal(t, "returning-node", node)
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending task was not picked up after its node reconnected")
+	}
+	require.Equal(t, ops.NodeTaskPhasePending, job.Status.NodeStatus[0].Phase)
+	require.Eventually(t, func() bool {
+		_, err := executor.GetExecutor(ops.ResourceImagePrePullJob, reference)
+		return errors.Is(err, executor.ErrExecutorNotExists)
+	}, time.Second, time.Millisecond)
 }

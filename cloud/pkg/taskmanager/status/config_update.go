@@ -31,6 +31,9 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 	if err != nil {
 		return fmt.Errorf("failed to get configupdate job %s, err: %v", opts.JobName, err)
 	}
+	if matches, err := opts.matchJob(job); !matches {
+		return err
+	}
 
 	// Find the node task status by node name. If not found, return error.
 	var nodeStatus *operationsv1alpha2.ConfigUpdateJobNodeTaskStatus
@@ -44,6 +47,19 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 	if nodeStatus == nil {
 		return fmt.Errorf("unable to match node task, invalid node name '%s'", opts.NodeName)
 	}
+	if matches, err := opts.matchNode(job.UID, nodeStatus.Phase, nodeStatus.LastActivityTime); !matches {
+		return err
+	}
+	var lastActionTime string
+	if n := len(nodeStatus.ActionFlow); n > 0 {
+		lastActionTime = nodeStatus.ActionFlow[n-1].Time
+	}
+	if !opts.timeoutElapsed(nodeStatus.LastActivityTime, lastActionTime, job.Spec.TimeoutSeconds) {
+		return nil
+	}
+	if opts.ReleaseClaim && len(nodeStatus.ActionFlow) > 0 {
+		return nil
+	}
 
 	// Set the node task status fields and update the configupdate job.
 	if opts.ActionStatus != nil {
@@ -51,12 +67,17 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 		if !ok {
 			return fmt.Errorf("invalid configupdate action status type %T", opts.ActionStatus)
 		}
-		if nodeStatus.ActionFlow == nil {
-			nodeStatus.ActionFlow = make([]operationsv1alpha2.ConfigUpdateJobActionStatus, 0)
+		if n := len(nodeStatus.ActionFlow); n > 0 {
+			last := nodeStatus.ActionFlow[n-1]
+			if last.Action == actionStatus.Action && last.Status == actionStatus.Status {
+				return nil
+			}
 		}
 		nodeStatus.ActionFlow = append(nodeStatus.ActionFlow, *actionStatus)
 	}
 	nodeStatus.Phase = opts.Phase
+	nodeStatus.Reason = opts.Reason
+	opts.recordActivity(&nodeStatus.LastActivityTime)
 
 	_, err = cli.OperationsV1alpha2().ConfigUpdateJobs().UpdateStatus(ctx, job, metav1.UpdateOptions{})
 	if err != nil {

@@ -220,7 +220,7 @@ spec:
     #  matchLabels:
     #    "node-role.kubernetes.io/edge": ""
     #    node-role.kubernetes.io/agent: ""
-    imageSecret: default/secret
+    imageSecrets: default/secret
     timeoutSeconds: 300
     retryTimes: 1
   imagePrePullOverriders: 

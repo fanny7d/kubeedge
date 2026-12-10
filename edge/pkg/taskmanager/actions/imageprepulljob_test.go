@@ -26,6 +26,7 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
@@ -33,6 +34,7 @@ import (
 	edgecoreconfig "github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/edge/cmd/edgecore/app/options"
+	metaclient "github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
 	"github.com/kubeedge/kubeedge/pkg/image"
 )
 
@@ -74,12 +76,37 @@ func TestImagePrePullJobCheckItems(t *testing.T) {
 	})
 }
 
+func TestImagePrePullJobRejectsNegativeRetryTimes(t *testing.T) {
+	spec := &cachedSpecSerializer{
+		spec: &operationsv1alpha2.ImagePrePullJobSpec{
+			ImagePrePullTemplate: operationsv1alpha2.ImagePrePullTemplate{RetryTimes: -1},
+		},
+	}
+	handler := &imagePrePullJobActionHandler{}
+
+	resp := handler.pullImages(context.Background(), "", "", spec)
+	require.ErrorContains(t, resp.Error(), "retryTimes must be non-negative")
+}
+
+func TestImagePrePullJobStopsWhenContextIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	spec := &cachedSpecSerializer{spec: &operationsv1alpha2.ImagePrePullJobSpec{}}
+	handler := &imagePrePullJobActionHandler{}
+
+	resp := handler.pullImages(ctx, "", "", spec)
+	require.ErrorIs(t, resp.Error(), context.Canceled)
+}
+
 func TestImagePrePullJobPullImages(t *testing.T) {
+	const privateImage = "registry.example.com/team/app:v1"
+	const publicImage = "public.example.org/app:v1"
 	ctx := context.TODO()
 	specser := &cachedSpecSerializer{
 		spec: &operationsv1alpha2.ImagePrePullJobSpec{
 			ImagePrePullTemplate: operationsv1alpha2.ImagePrePullTemplate{
-				Images: []string{"image1", "image2"},
+				Images:      []string{privateImage, publicImage},
+				ImageSecret: "default/registry-credentials",
 			},
 		},
 	}
@@ -98,22 +125,36 @@ func TestImagePrePullJobPullImages(t *testing.T) {
 	) (*image.RuntimeImpl, error) {
 		return imagert, nil
 	})
+	patches.ApplyMethodFunc(reflect.TypeOf(metaclient.New().Secrets("default")), "Get",
+		func(name string) (*corev1.Secret, error) {
+			require.Equal(t, "registry-credentials", name)
+			return &corev1.Secret{
+				Type: corev1.SecretTypeDockerConfigJson,
+				Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(
+					`{"auths":{"registry.example.com":{"auth":"YWxpY2U6cHc="}}}`,
+				)},
+			}, nil
+		})
 	patches.ApplyMethodFunc(reflect.TypeOf(imagert), "PullImage",
 		func(_ctx context.Context,
 			image string,
-			_authConfig *runtimeapi.AuthConfig,
+			authConfig *runtimeapi.AuthConfig,
 			_sandboxConfig *runtimeapi.PodSandboxConfig,
 		) error {
-			if image == "image2" {
+			if image == publicImage {
+				require.Nil(t, authConfig)
 				return errors.New("test error")
 			}
+			require.Equal(t, privateImage, image)
+			require.Equal(t, &runtimeapi.AuthConfig{Username: "alice", Password: "pw"}, authConfig)
 			return nil
 		})
 
 	resp := h.pullImages(ctx, "", "", specser)
 	require.ErrorContains(t, resp.Error(), pullImageFailureMessage)
 	imagePrePullResp, ok := resp.(*imagePrePullJobActionResponse)
-	assert.True(t, ok)
+	require.True(t, ok)
+	require.Len(t, imagePrePullResp.imageStatus, 2)
 	assert.Equal(t, metav1.ConditionTrue, imagePrePullResp.imageStatus[0].Status)
 	assert.Equal(t, metav1.ConditionFalse, imagePrePullResp.imageStatus[1].Status)
 	assert.Equal(t, "test error", imagePrePullResp.imageStatus[1].Reason)

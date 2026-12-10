@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kubeedge/api/apis/common/constants"
@@ -46,16 +47,15 @@ func DefaultStateRoot() string {
 // directory. The directory can also be mounted into the copy container for a
 // completion marker.
 func Create(root, uid string) (string, error) {
-	if uid == "" || filepath.Base(uid) != uid || uid == "." {
-		return "", fmt.Errorf("invalid resource-copy sandbox UID %q", uid)
+	stateDirectory, err := stateDirectoryForUID(root, uid)
+	if err != nil {
+		return "", err
 	}
-	stateDirectory := filepath.Join(root, uid)
-	if err := os.MkdirAll(stateDirectory, 0700); err != nil {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", fmt.Errorf("create resource-copy state root: %w", err)
+	}
+	if err := os.Mkdir(stateDirectory, 0700); err != nil {
 		return "", fmt.Errorf("create resource-copy state directory: %w", err)
-	}
-	if err := os.Chmod(stateDirectory, 0700); err != nil {
-		_ = os.RemoveAll(stateDirectory)
-		return "", fmt.Errorf("secure resource-copy state directory: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(stateDirectory, activeFile), nil, 0600); err != nil {
 		_ = os.RemoveAll(stateDirectory)
@@ -64,16 +64,30 @@ func Create(root, uid string) (string, error) {
 	return stateDirectory, nil
 }
 
+func stateDirectoryForUID(root, uid string) (string, error) {
+	if !filepath.IsLocal(uid) || uid == "." || filepath.Base(uid) != uid || strings.ContainsAny(uid, "/\\") {
+		return "", fmt.Errorf("invalid resource-copy sandbox UID %q", uid)
+	}
+	return filepath.Join(root, uid), nil
+}
+
 // IsActive reports whether a runtime-only pod is a currently guarded KubeEdge
 // resource-copy sandbox. Stale guards are removed so a crashed copy cannot
 // leak an orphan sandbox indefinitely.
 func IsActive(root, name, namespace, uid string, now time.Time) bool {
-	if name != copyPodName || namespace != copyNamespace || uid == "" || filepath.Base(uid) != uid {
+	if name != copyPodName || namespace != copyNamespace {
 		return false
 	}
-	stateDirectory := filepath.Join(root, uid)
-	info, err := os.Stat(filepath.Join(stateDirectory, activeFile))
+	stateDirectory, err := stateDirectoryForUID(root, uid)
 	if err != nil {
+		return false
+	}
+	directory, err := os.Lstat(stateDirectory)
+	if err != nil || !directory.IsDir() {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(stateDirectory, activeFile))
+	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	age := now.Sub(info.ModTime())

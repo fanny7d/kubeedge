@@ -17,6 +17,7 @@ limitations under the License.
 package synccontroller
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -28,8 +29,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/tools/cache"
 
+	policyv1alpha1 "github.com/kubeedge/api/apis/policy/v1alpha1"
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
+	crdfake "github.com/kubeedge/api/client/clientset/versioned/fake"
 	"github.com/kubeedge/beehive/pkg/common"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
@@ -217,6 +221,81 @@ func receiveCloudHubMessage() <-chan model.Message {
 		ch <- message
 	}()
 	return ch
+}
+
+type accessSnapshotLister struct {
+	informers.Manager
+	lister cache.GenericLister
+}
+
+func (l accessSnapshotLister) GetLister(resource schema.GroupVersionResource) (cache.GenericLister, error) {
+	if resource != policyv1alpha1.SchemeGroupVersion.WithResource("serviceaccountaccesses") {
+		return nil, fmt.Errorf("unexpected resource %s", resource)
+	}
+	return l.lister, nil
+}
+
+func TestReconcileObjectSyncHonorsServiceAccountAccessMembership(t *testing.T) {
+	beehiveContext.InitContext([]string{common.MsgCtxTypeChannel})
+	beehiveContext.AddModule(&common.ModuleInfo{ModuleName: modules.CloudHubModuleName, ModuleType: common.MsgCtxTypeChannel})
+	t.Cleanup(func() { beehiveContext.Cleanup(modules.CloudHubModuleName) })
+
+	const node = "edge-a"
+	const uid = "access-uid"
+	const namespace = "apps"
+	const name = "agent"
+	resource := policyv1alpha1.SchemeGroupVersion.WithResource("serviceaccountaccesses")
+	tests := []struct {
+		name   string
+		cached []string
+		latest []string
+		want   string
+	}{
+		{"revoked on this replica's node", []string{"edge-b"}, []string{"edge-b"}, model.DeleteOperation},
+		{"still authorized", []string{node, "edge-b"}, []string{node, "edge-b"}, model.UpdateOperation},
+		{"regranted after stale cache snapshot", []string{"edge-b"}, []string{node, "edge-b"}, model.UpdateOperation},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := &policyv1alpha1.ServiceAccountAccess{
+				ObjectMeta: v1.ObjectMeta{Name: name, Namespace: namespace, UID: uid, ResourceVersion: "3"},
+				Status:     policyv1alpha1.AccessStatus{NodeList: tt.latest},
+			}
+			cached := newUnstructured(resource.GroupVersion().String(), "ServiceAccountAccess", namespace, name)
+			cached.SetUID(uid)
+			cached.SetResourceVersion("2")
+			if err := unstructured.SetNestedStringSlice(cached.Object, tt.cached, "status", "nodeList"); err != nil {
+				t.Fatal(err)
+			}
+			index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := index.Add(cached); err != nil {
+				t.Fatal(err)
+			}
+			controller := &SyncController{
+				informerManager: accessSnapshotLister{lister: cache.NewGenericLister(index, resource.GroupResource())},
+				crdclient:       crdfake.NewSimpleClientset(current),
+			}
+			ledger := &v1alpha1.ObjectSync{
+				ObjectMeta: v1.ObjectMeta{Name: BuildObjectSyncName(node, uid), Namespace: namespace},
+				Spec: v1alpha1.ObjectSyncSpec{
+					ObjectName: name, ObjectKind: "ServiceAccountAccess", ObjectAPIVersion: resource.GroupVersion().String(),
+				},
+			}
+			ledger.Status.ObjectResourceVersion = "1"
+			controller.reconcileObjectSync(ledger)
+			select {
+			case msg := <-receiveCloudHubMessage():
+				if msg.GetOperation() != tt.want || msg.GetResource() != "node/edge-a/apps/serviceaccountaccess/agent" {
+					t.Fatalf("operation=%q resource=%q, want %q on edge-a", msg.GetOperation(), msg.GetResource(), tt.want)
+				}
+				if tt.want == model.DeleteOperation && msg.GetResourceVersion() != current.ResourceVersion {
+					t.Fatalf("revocation resource version = %q, want %q", msg.GetResourceVersion(), current.ResourceVersion)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected an edge sync message")
+			}
+		})
+	}
 }
 
 func newUnstructured(apiVersion, kind, namespace, name string) *unstructured.Unstructured {

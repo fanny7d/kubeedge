@@ -450,6 +450,15 @@ func TestEnqueueAckMessageInitializesExistingClusterObjectSyncAfterCreateRace(t 
 }
 
 func TestEnqueueAckMessagePersistsServiceAccountAccessWithoutLocalSession(t *testing.T) {
+	for _, operation := range []string{beehivemodel.UpdateOperation, beehivemodel.DeleteOperation} {
+		t.Run(operation, func(t *testing.T) {
+			assertServiceAccountAccessSyncPoint(t, operation)
+		})
+	}
+}
+
+func assertServiceAccountAccessSyncPoint(t *testing.T, operation string) {
+	t.Helper()
 	client := fake.NewSimpleClientset()
 	manager := session.NewSessionManager(10)
 
@@ -464,7 +473,7 @@ func TestEnqueueAckMessagePersistsServiceAccountAccessWithoutLocalSession(t *tes
 	msg := beehivemodel.NewMessage("").
 		SetResourceVersion(serviceAccountAccess.ResourceVersion).
 		FillBody(serviceAccountAccess).
-		BuildRouter("policycontroller", "resource", "node/"+tf.TestNodeID+"/"+tf.TestNamespace+"/serviceaccountaccess/orangepi-agent", "update")
+		BuildRouter("policycontroller", "resource", "node/"+tf.TestNodeID+"/"+tf.TestNamespace+"/serviceaccountaccess/orangepi-agent", operation)
 	objectSyncLister := synclisters.NewObjectSyncLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	clusterObjectSyncLister := synclisters.NewClusterObjectSyncLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	dispatcher := &messageDispatcher{

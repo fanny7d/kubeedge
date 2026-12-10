@@ -22,8 +22,6 @@ import (
 	"fmt"
 	"strings"
 
-	v1 "k8s.io/api/core/v1"
-	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 
 	api "github.com/kubeedge/api/apis/fsm/v1alpha1"
@@ -35,6 +33,7 @@ import (
 	commonmsg "github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	metaclient "github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
 	"github.com/kubeedge/kubeedge/pkg/containers"
+	"github.com/kubeedge/kubeedge/pkg/image"
 	"github.com/kubeedge/kubeedge/pkg/util/fsm"
 )
 
@@ -128,11 +127,14 @@ func getImagePrePullJobRequest(taskReq commontypes.NodeTaskRequest) (*commontype
 
 func prePullImages(prePullReq commontypes.ImagePrePullJobRequest, ctrcli containers.ContainerRuntime,
 ) (string, []v1alpha1.ImageStatus) {
+	if prePullReq.RetryTimes < 0 {
+		return fmt.Sprintf("retryTimes must be non-negative, got %d", prePullReq.RetryTimes), []v1alpha1.ImageStatus{}
+	}
 	ctx := context.Background()
 	errorStr := ""
-	authConfig, err := makeAuthConfig(prePullReq.Secret)
+	auth, err := makePullSecretAuth(prePullReq.Secret)
 	if err != nil {
-		return errorStr, []v1alpha1.ImageStatus{}
+		return err.Error(), []v1alpha1.ImageStatus{}
 	}
 
 	var imageStatus []v1alpha1.ImageStatus
@@ -141,7 +143,7 @@ func prePullImages(prePullReq commontypes.ImagePrePullJobRequest, ctrcli contain
 			Image: image,
 		}
 		for i := 0; i <= int(prePullReq.RetryTimes); i++ {
-			err = ctrcli.PullImage(ctx, image, authConfig, nil)
+			err = auth.PullImage(ctx, ctrcli, image)
 			if err == nil {
 				break
 			}
@@ -161,7 +163,7 @@ func prePullImages(prePullReq commontypes.ImagePrePullJobRequest, ctrcli contain
 	return errorStr, imageStatus
 }
 
-func makeAuthConfig(pullsecret string) (*runtimeapi.AuthConfig, error) {
+func makePullSecretAuth(pullsecret string) (*image.PullSecretAuth, error) {
 	if pullsecret == "" {
 		return nil, nil
 	}
@@ -177,11 +179,11 @@ func makeAuthConfig(pullsecret string) (*runtimeapi.AuthConfig, error) {
 		return nil, fmt.Errorf("get secret %s failed, %v", secretSli[1], err)
 	}
 
-	var auth runtimeapi.AuthConfig
-	err = json.Unmarshal(secret.Data[v1.DockerConfigJsonKey], &auth)
+	auth, err := image.NewPullSecretAuth(secret)
 	if err != nil {
-		return nil, fmt.Errorf("unmarshal secret %s to auth file failed, %v", secretSli[1], err)
+		return nil, fmt.Errorf("failed to read registry credentials from secret %s/%s: %w",
+			secretSli[0], secretSli[1], err)
 	}
 
-	return &auth, nil
+	return auth, nil
 }

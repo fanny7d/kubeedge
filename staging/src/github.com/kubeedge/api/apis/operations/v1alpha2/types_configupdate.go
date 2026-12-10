@@ -127,6 +127,10 @@ type ConfigUpdateJobNodeTaskStatus struct {
 	// ActionFlow represents for the results of executing the action flow.
 	ActionFlow []ConfigUpdateJobActionStatus `json:"actionFlow,omitempty"`
 
+	// LastActivityTime is when CloudCore dispatched the task or accepted its latest report.
+	// +optional
+	LastActivityTime *metav1.Time `json:"lastActivityTime,omitempty"`
+
 	// NodeName is the name of edge node.
 	NodeName string `json:"nodeName,omitempty"`
 

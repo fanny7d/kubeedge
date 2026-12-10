@@ -19,12 +19,10 @@ package downstream
 import (
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
-	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 )
 
 func TestNodeUpgradeJobCanDownstreamPhase(t *testing.T) {
@@ -42,7 +40,7 @@ func TestNodeUpgradeJobCanDownstreamPhase(t *testing.T) {
 			name: "cannot downstream phase",
 			obj: &operationsv1alpha2.NodeUpgradeJob{
 				Status: operationsv1alpha2.NodeUpgradeJobStatus{
-					Phase: operationsv1alpha2.JobPhaseInProgress,
+					Phase: operationsv1alpha2.JobPhaseCompleted,
 				},
 			},
 			want: false,
@@ -66,29 +64,4 @@ func TestNodeUpgradeJobCanDownstreamPhase(t *testing.T) {
 			assert.Equal(t, c.want, handler.CanDownstreamPhase(c.obj))
 		})
 	}
-}
-
-func TestNodeUpgradeJobInterruptExecutor(t *testing.T) {
-	var interrupted, removed bool
-
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	patches.ApplyFunc(executor.GetExecutor, func(_resourceType, _jobname string,
-	) (*executor.NodeTaskExecutor, error) {
-		return &executor.NodeTaskExecutor{}, nil
-	})
-	patches.ApplyMethodFunc(&executor.NodeTaskExecutor{}, "Interrupt", func() {
-		interrupted = true
-	})
-	patches.ApplyFunc(executor.RemoveExecutor, func(_resourceType, _jobName string) {
-		removed = true
-	})
-
-	handler := &NodeUpgradeJobHandler{
-		logger: klog.Background(),
-	}
-	handler.InterruptExecutor(&operationsv1alpha2.NodeUpgradeJob{})
-	assert.True(t, interrupted)
-	assert.True(t, removed)
 }

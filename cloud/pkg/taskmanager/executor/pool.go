@@ -16,6 +16,8 @@ limitations under the License.
 
 package executor
 
+import "context"
+
 type Pool struct {
 	pool chan struct{}
 }
@@ -29,8 +31,13 @@ func NewPool(size int) *Pool {
 	}
 }
 
-func (p *Pool) Acquire() {
-	p.pool <- struct{}{}
+func (p *Pool) Acquire(ctx context.Context) bool {
+	select {
+	case p.pool <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (p *Pool) Release() {

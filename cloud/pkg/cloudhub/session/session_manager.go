@@ -23,7 +23,9 @@ import (
 
 	"k8s.io/klog/v2"
 
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/pkg/nodetask"
 )
 
 type Manager struct {
@@ -88,6 +90,18 @@ func (sm *Manager) GetSession(nodeID string) (*NodeSession, bool) {
 	}
 
 	return nil, false
+}
+
+// SendNodeTask reports an unavailable session only before writing to the transport.
+func (sm *Manager) SendNodeTask(nodeID string, message beehivemodel.Message) error {
+	session, ok := sm.GetSession(nodeID)
+	if !ok || session.ctx.Err() != nil {
+		return nodetask.ErrNoLocalSession
+	}
+	if err := session.connection.WriteMessageAsync(&message); err != nil {
+		return fmt.Errorf("%w: %v", nodetask.ErrDeliveryUncertain, err)
+	}
+	return nil
 }
 
 // ReachLimit checks whether the connected nodes exceeds the node limit number
