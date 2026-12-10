@@ -146,7 +146,9 @@ func TestNodeCreateMappingFailureIsRetryable(t *testing.T) {
 	}
 	r := &rbacFaultReader{Reader: cli, operation: "List", kind: "PodList", failure: context.DeadlineExceeded}
 	c.Reader = r
+	c.Client = listErrorClient{Client: cli, err: context.DeadlineExceeded}
 	requests := c.mapNodeFunc(ctx, node)
+	c.Client = cli
 	if len(requests) != 1 || requests[0].Namespace != "" {
 		t.Fatalf("lost node retry: %v", requests)
 	}
