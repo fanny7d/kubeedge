@@ -106,8 +106,8 @@ func (executor *configUpdateExecutor) configUpdate(opts ConfigUpdateOptions) err
 	if err != nil {
 		return fmt.Errorf("failed to read configfile %s, err: %v", opts.Config, err)
 	}
-	edgeConfigure, err := parseUpdatedEdgeConfig(data, opts.Sets)
-	if err != nil {
+	edgeConfigure := &v1alpha2.EdgeCoreConfig{}
+	if err := parseUpdatedEdgeConfig(edgeConfigure, data, opts.Sets); err != nil {
 		return err
 	}
 
@@ -117,15 +117,14 @@ func (executor *configUpdateExecutor) configUpdate(opts ConfigUpdateOptions) err
 	return restartEdgeCoreForConfigUpdate()
 }
 
-func parseUpdatedEdgeConfig(data []byte, sets string) (*v1alpha2.EdgeCoreConfig, error) {
-	cfg := &v1alpha2.EdgeCoreConfig{}
+func parseUpdatedEdgeConfig(cfg *v1alpha2.EdgeCoreConfig, data []byte, sets string) error {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal configfile: %w", err)
+		return fmt.Errorf("failed to unmarshal configfile: %w", err)
 	}
 	if err := util.ParseSet(cfg, sets); err != nil {
-		return nil, fmt.Errorf("failed to apply configuration settings: %w", err)
+		return fmt.Errorf("failed to apply configuration settings: %w", err)
 	}
-	return cfg, nil
+	return nil
 }
 
 func restartEdgeCoreForConfigUpdate() error {

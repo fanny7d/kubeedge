@@ -18,6 +18,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,8 +26,12 @@ import (
 	"k8s.io/klog/v2"
 
 	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/beehive/pkg/common"
+	beehive "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/status"
+	"github.com/kubeedge/kubeedge/common/constants"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
@@ -83,4 +88,45 @@ func TestHandleUpstreamMessageRejectsInvalidActionAndReference(t *testing.T) {
 	res.JobName = "test-job~"
 	require.ErrorContains(t, handleUpstreamMessage(ctx, handler, taskmsg.UpstreamMessage{Action: "Pull"}, res),
 		"invalid node job reference")
+}
+
+func TestConfigUpdateAckWaitsForAppliedStatus(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	beehive.InitContext([]string{common.MsgCtxTypeChannel})
+	beehive.AddModule(&common.ModuleInfo{ModuleName: modules.CloudHubModuleName, ModuleType: common.MsgCtxTypeChannel})
+	t.Cleanup(func() { beehive.Cleanup(modules.CloudHubModuleName) })
+	Init(ctx)
+	original := upstreamHandlers[ops.ResourceConfigUpdateJob]
+	t.Cleanup(func() { upstreamHandlers[ops.ResourceConfigUpdateJob] = original })
+
+	writes := 0
+	upstreamHandlers[ops.ResourceConfigUpdateJob] = &ConfigUpdateJobHandler{
+		logger: klog.Background(),
+		updateStatus: func(context.Context, status.TryUpdateStatusOptions) error {
+			writes++
+			if writes == 1 {
+				return errors.New("temporary status write failure")
+			}
+			return nil
+		},
+	}
+	statusChan := make(chan model.Message, 2)
+	Start(ctx, statusChan)
+	res := taskmsg.Resource{APIVersion: ops.SchemeGroupVersion.String(), ResourceType: ops.ResourceConfigUpdateJob,
+		JobName: "test-job~current-uid", NodeName: "node-one"}
+	var id string
+	for range 2 {
+		report := model.NewMessage("").SetResourceOperation(res.String(), taskmsg.OperationUpdateNodeActionStatus).
+			FillBody(taskmsg.UpstreamMessage{Action: string(ops.ConfigUpdateJobActionUpdate), Succ: true})
+		report.Header.Sync = true
+		id = report.GetID()
+		statusChan <- *report
+	}
+	close(statusChan)
+	response := receiveJobMessage(t, modules.CloudHubModuleName)
+	require.Equal(t, id, response.GetParentID(), "the failed write must not be acknowledged")
+	require.Equal(t, model.ResponseOperation, response.GetOperation())
+	require.Equal(t, constants.MessageSuccessfulContent, response.GetContent())
 }

@@ -58,6 +58,7 @@ type ServerCertificateManager struct {
 	nodeName      types.NodeName
 	ips           []net.IP
 	certDirectory string
+	servingCAFile string
 	now           func() time.Time
 
 	cloudConnected func() bool
@@ -71,7 +72,7 @@ func NewServerCertificateManager(
 	kubeClient clientset.Interface,
 	nodeName types.NodeName,
 	ips []net.IP,
-	certDirectory string) (*ServerCertificateManager, error) {
+	certDirectory string, servingCAFile string) (*ServerCertificateManager, error) {
 	var clientsetFn certificate.ClientsetFunc
 	if kubeClient != nil {
 		clientsetFn = func(current *tls.Certificate) (clientset.Interface, error) {
@@ -118,6 +119,7 @@ func NewServerCertificateManager(
 		nodeName:       nodeName,
 		ips:            append([]net.IP(nil), ips...),
 		certDirectory:  certDirectory,
+		servingCAFile:  servingCAFile,
 		now:            time.Now,
 		cloudConnected: cloudconnection.IsConnected,
 		retryInterval:  pollInterval,
@@ -181,6 +183,16 @@ func (scm *ServerCertificateManager) validateCurrentServingCertificateWithRoots(
 }
 
 func (scm *ServerCertificateManager) validateServingCertificateWithRoots(current *tls.Certificate, roots *x509.CertPool) error {
+	if scm.servingCAFile != "" {
+		bundle, err := os.ReadFile(scm.servingCAFile)
+		if err != nil {
+			return fmt.Errorf("read MetaServer serving CA: %w", err)
+		}
+		roots, err = newVerifiedCAPool(bundle)
+		if err != nil {
+			return fmt.Errorf("validate MetaServer serving CA: %w", err)
+		}
+	}
 	if current == nil {
 		return fmt.Errorf("cached MetaServer serving certificate is missing or expired")
 	}

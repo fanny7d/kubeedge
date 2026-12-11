@@ -17,17 +17,26 @@ limitations under the License.
 package edge
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 
+	edgeconfig "github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
+	"github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2/validation"
 	operations "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/kubeedge/keadm/cmd/keadm/app/cmd/util/idempotency"
+	"github.com/kubeedge/kubeedge/pkg/features"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 	"github.com/kubeedge/kubeedge/pkg/util/files"
@@ -37,11 +46,8 @@ import (
 // restarted even when its service uses KillMode=control-group.
 func runConfigUpdateJob(opts ConfigUpdateOptions, job configupdate.Job, timeout time.Duration) error {
 	dir := configupdate.ResultsDir()
-	resultPath := job.ResultPath(dir)
-	if _, err := os.Stat(resultPath); err == nil {
+	if job.HasResult(dir) {
 		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -64,9 +70,10 @@ func runConfigUpdateJob(opts ConfigUpdateOptions, job configupdate.Job, timeout 
 				klog.ErrorS(err, "Failed to release configuration update lock")
 			}
 		}()
-		result.Actions = applyConfigUpdateJob(opts, backup, restartEdgeCoreForConfigUpdate)
+		restart := func() error { return restartManagedEdgeCore(dir, min(timeout, time.Minute)) }
+		result.Actions = applyConfigUpdateJob(opts, backup, restart)
 	}
-	result.ExpiresAt = time.Now().Add(timeout)
+	result.ExpiresAt = time.Now().Add(configupdate.ResultRetention(timeout))
 	if err := result.Write(dir); err != nil {
 		return err
 	}
@@ -87,7 +94,12 @@ func applyConfigUpdateJob(opts ConfigUpdateOptions, backup string, restart func(
 	if err != nil {
 		return []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, err)}
 	}
-	info, err := os.Stat(path)
+	original, err := os.Open(path)
+	if err != nil {
+		return []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, err)}
+	}
+	defer original.Close()
+	info, err := original.Stat()
 	if err != nil {
 		return []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, err)}
 	}
@@ -95,7 +107,7 @@ func applyConfigUpdateJob(opts ConfigUpdateOptions, backup string, restart func(
 		err := fmt.Errorf("configuration path %q is not a regular file", path)
 		return []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, err)}
 	}
-	previous, err := os.ReadFile(path)
+	previous, err := io.ReadAll(original)
 	if err != nil {
 		return []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, err)}
 	}
@@ -104,17 +116,21 @@ func applyConfigUpdateJob(opts ConfigUpdateOptions, backup string, restart func(
 	}
 
 	actions := []taskmsg.UpstreamMessage{configAction(operations.ConfigUpdateJobActionBackUp, nil)}
-	restartAttempted := false
+	configTouched, restartAttempted := false, false
 	updateErr := func() error {
-		updated, err := parseUpdatedEdgeConfig(previous, opts.Sets)
-		if err != nil {
+		updated := edgeconfig.NewDefaultEdgeCoreConfig()
+		if err := parseUpdatedEdgeConfig(updated, previous, opts.Sets); err != nil {
+			return err
+		}
+		if err := validateManagedEdgeConfig(updated); err != nil {
 			return err
 		}
 		data, err := yaml.Marshal(updated)
 		if err != nil {
 			return err
 		}
-		if err := files.AtomicWriteFile(path, data, info.Mode().Perm()); err != nil {
+		configTouched = true
+		if err := files.AtomicReplaceFile(path, data, original); err != nil {
 			return err
 		}
 		restartAttempted = true
@@ -124,7 +140,10 @@ func applyConfigUpdateJob(opts ConfigUpdateOptions, backup string, restart func(
 	if updateErr != nil {
 		// A write can fail after rename(2). Restore the original bytes even if
 		// the service had not yet been restarted.
-		restoreErr := files.AtomicWriteFile(path, previous, info.Mode().Perm())
+		var restoreErr error
+		if configTouched {
+			restoreErr = files.AtomicReplaceFile(path, previous, original)
+		}
 		if restoreErr == nil && restartAttempted {
 			restoreErr = restart()
 		}
@@ -144,4 +163,55 @@ func configAction(action operations.ConfigUpdateJobAction, err error) taskmsg.Up
 		report.Reason = err.Error()
 	}
 	return report
+}
+
+func validateManagedEdgeConfig(cfg *edgeconfig.EdgeCoreConfig) error {
+	m := cfg.Modules
+	if cfg.DataBase == nil || m == nil || m.Edged == nil || m.Edged.TailoredKubeletConfig == nil ||
+		m.EdgeHub == nil || m.EdgeHub.WebSocket == nil || m.EdgeHub.Quic == nil || m.EventBus == nil || m.MetaManager == nil || m.ServiceBus == nil ||
+		m.DeviceTwin == nil || m.DBTest == nil || m.EdgeStream == nil {
+		return errors.New("required EdgeCore configuration is missing")
+	}
+	if !m.EdgeHub.Enable || m.TaskManager == nil || !m.TaskManager.Enable {
+		return errors.New("configuration update requires EdgeHub and TaskManager to stay enabled")
+	}
+	if errs := validation.ValidateEdgeCoreConfiguration(cfg); len(errs) > 0 {
+		return errs.ToAggregate()
+	}
+	return features.DefaultMutableFeatureGate.DeepCopy().SetFromMap(cfg.FeatureGates)
+}
+
+func restartManagedEdgeCore(dir string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	pid, err := edgeCoreMainPID(ctx)
+	if err != nil {
+		return err
+	}
+	probe, err := configupdate.BeginStartupProbe(dir, pid)
+	if err != nil {
+		return err
+	}
+	defer probe.Cleanup(dir)
+	if err := exec.CommandContext(ctx, "systemctl", "restart", "edgecore.service").Run(); err != nil {
+		return fmt.Errorf("restart EdgeCore: %w", err)
+	}
+	if err := wait.PollUntilContextCancel(ctx, 250*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+		pid, err := edgeCoreMainPID(ctx)
+		if err != nil {
+			return false, err
+		}
+		return probe.IsReady(dir, pid)
+	}); err != nil {
+		return fmt.Errorf("restarted EdgeCore did not reconnect: %w", err)
+	}
+	return nil
+}
+
+func edgeCoreMainPID(ctx context.Context) (int, error) {
+	output, err := exec.CommandContext(ctx, "systemctl", "show", "--property=MainPID", "--value", "edgecore.service").Output()
+	if err != nil {
+		return 0, fmt.Errorf("read EdgeCore main PID: %w", err)
+	}
+	return strconv.Atoi(strings.TrimSpace(string(output)))
 }

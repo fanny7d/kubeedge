@@ -836,3 +836,13 @@ func TestDeleteNodeMessagePool(t *testing.T) {
 		t.Errorf("expected pool not exist but got it")
 	}
 }
+
+func TestNodeTaskReportMatchesSession(t *testing.T) {
+	const resource = "operations.kubeedge.io/v1alpha2/configupdatejob/job~uid/node/node-one"
+	if !nodeTaskReportMatchesSession(resource, "node-one") {
+		t.Fatal("valid report was rejected")
+	}
+	if nodeTaskReportMatchesSession(resource, "node-two") || nodeTaskReportMatchesSession(resource, "") {
+		t.Fatal("report was accepted for a different or missing session identity")
+	}
+}

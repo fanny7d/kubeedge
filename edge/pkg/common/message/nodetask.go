@@ -18,9 +18,11 @@ package message
 
 import (
 	"fmt"
+	"time"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/common/types"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
@@ -41,4 +43,20 @@ func ReportNodeTaskStatus(res taskmsg.Resource, msgbody taskmsg.UpstreamMessage)
 		SetResourceOperation(res.String(), taskmsg.OperationUpdateNodeActionStatus).
 		FillBody(msgbody)
 	beehiveContext.Send(modules.EdgeHubModuleName, *msg)
+}
+
+// ReportConfigUpdateStatus waits for CloudCore to persist or discard this action.
+// On transport or server failure the caller retains the result for replay.
+func ReportConfigUpdateStatus(res taskmsg.Resource, body taskmsg.UpstreamMessage) error {
+	msg := model.NewMessage("").SetRoute(modules.EdgeHubModuleName, modules.HubGroup).
+		SetResourceOperation(res.String(), taskmsg.OperationUpdateNodeActionStatus).
+		FillBody(body)
+	response, err := beehiveContext.SendSync(modules.EdgeHubModuleName, *msg, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if response.GetOperation() != model.ResponseOperation || response.GetContent() != constants.MessageSuccessfulContent {
+		return fmt.Errorf("CloudCore did not acknowledge configuration update status")
+	}
+	return nil
 }

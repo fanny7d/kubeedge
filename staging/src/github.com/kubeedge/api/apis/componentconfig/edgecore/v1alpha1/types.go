@@ -404,6 +404,9 @@ type MetaServer struct {
 	TLSCaFile         string `json:"tlsCaFile"`
 	TLSCertFile       string `json:"tlsCertFile"`
 	TLSPrivateKeyFile string `json:"tlsPrivateKeyFile"`
+	// TLSServingCAFile is the trust bundle for a dedicated kubelet-serving signer.
+	// It defaults to the Kubernetes API CA. TLSCaFile still authenticates node clients.
+	TLSServingCAFile string `json:"tlsServingCAFile,omitempty"`
 }
 
 // ServiceBus indicates the ServiceBus module config

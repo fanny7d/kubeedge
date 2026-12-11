@@ -358,7 +358,7 @@ func (ls *MetaServer) prepareServer(ctx context.Context) error {
 		certificate.NewSimpleClientset(),
 		types.NodeName(metaserverconfig.Config.NodeName),
 		certIPs,
-		certificate.CertificatesDir)
+		certificate.CertificatesDir, metaserverconfig.Config.TLSServingCAFile)
 	if err != nil {
 		return fmt.Errorf("failed to initialize certificate manager: %v", err)
 	}

@@ -170,6 +170,13 @@ func (u *StatusUpdater) Update(ctx context.Context, opts TryUpdateStatusOptions)
 	return retry.Do(
 		func() error {
 			err := u.tryUpdate(ctx, u.crdcli, opts)
+			if apierrors.IsNotFound(err) {
+				// Action reports for a deleted job are permanently obsolete.
+				if opts.ActionStatus != nil {
+					return nil
+				}
+				return retry.Unrecoverable(err)
+			}
 			if errors.Is(err, errTaskNotPending) {
 				return retry.Unrecoverable(err)
 			}

@@ -31,7 +31,7 @@ func tryUpdateImagePrePullJobStatus(ctx context.Context, cli crdcliset.Interface
 	// Get the image pre-pull job.
 	job, err := cli.OperationsV1alpha2().ImagePrePullJobs().Get(ctx, opts.JobName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to get image prepull job %s, err: %v", opts.JobName, err)
+		return fmt.Errorf("failed to get image prepull job %s: %w", opts.JobName, err)
 	}
 	if matches, err := opts.matchJob(job); !matches {
 		return err
@@ -91,7 +91,7 @@ func tryUpdateImagePrePullJobStatus(ctx context.Context, cli crdcliset.Interface
 
 	_, err = cli.OperationsV1alpha2().ImagePrePullJobs().UpdateStatus(ctx, job, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to update image prepull job %s status, err: %v", opts.JobName, err)
+		return fmt.Errorf("failed to update image prepull job %s status: %w", opts.JobName, err)
 	}
 	return nil
 }

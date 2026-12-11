@@ -17,6 +17,8 @@ limitations under the License.
 package taskmanager
 
 import (
+	"context"
+	"os"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -26,10 +28,12 @@ import (
 	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	taskmgrv1alpha1 "github.com/kubeedge/kubeedge/edge/pkg/taskmanager/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/features"
+	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
 	nodetaskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
 
@@ -75,8 +79,10 @@ func (t *TaskManager) RestartPolicy() *core.ModuleRestartPolicy {
 }
 
 func (t TaskManager) Start() {
-	ctx := beehiveContext.GetContext()
-	go replayConfigUpdateResults(ctx, t.logger)
+	ctx, cancel := context.WithCancel(beehiveContext.GetContext())
+	defer cancel()
+	connected := make(chan struct{}, 1)
+	go replayConfigUpdateResults(ctx, connected, t.logger)
 	for {
 		select {
 		case <-ctx.Done():
@@ -94,6 +100,15 @@ func (t TaskManager) Start() {
 			"operation", msg.GetOperation())
 
 		if msg.GetSource() == message.SourceNodeConnection {
+			if msg.GetContent() == cloudconnection.CloudConnected {
+				if err := configupdate.MarkReady(configupdate.ResultsDir(), os.Getpid()); err != nil {
+					t.logger.Error(err, "Failed to report EdgeCore configuration readiness")
+				}
+				select {
+				case connected <- struct{}{}:
+				default:
+				}
+			}
 			if err = ReportUpgradeStatus(ctx); err != nil {
 				t.logger.Error(err, "failed to report upgrade status and run next action")
 			}

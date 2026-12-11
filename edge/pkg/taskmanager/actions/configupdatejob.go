@@ -20,8 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +29,7 @@ import (
 	klog "k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/kubeedge/edge/cmd/edgecore/app/options"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/configupdate"
@@ -70,8 +71,8 @@ func (configUpdateJobActionHandler) startConfigUpdate(
 		return &baseActionResponse{err: fmt.Errorf("invalid ConfigUpdateJob spec type %T", specser.GetSpec())}
 	}
 	job := configupdate.Job{Reference: jobName, Node: nodeName}
-	resultPath := job.ResultPath(configupdate.ResultsDir())
-	if _, err := os.Stat(resultPath); err == nil {
+	dir := configupdate.ResultsDir()
+	if job.HasResult(dir) {
 		return &baseActionResponse{interrupt: true}
 	}
 	keadm, err := exec.LookPath("keadm")
@@ -80,6 +81,13 @@ func (configUpdateJobActionHandler) startConfigUpdate(
 	}
 	unit := "kubeedge-config-update-" + job.Key()
 	args := configUpdateServiceArgs(unit, keadm, job, spec)
+	if opts := options.GetEdgeCoreOptions(); opts != nil {
+		path, err := filepath.Abs(opts.ConfigFile)
+		if err != nil {
+			return &baseActionResponse{err: err}
+		}
+		args = append(args, "--config="+strings.ReplaceAll(path, "$", "$$"))
+	}
 	output, err := exec.Command("systemd-run", args...).CombinedOutput()
 	if err != nil {
 		// A duplicate dispatch can arrive while the first service is running
@@ -89,7 +97,7 @@ func (configUpdateJobActionHandler) startConfigUpdate(
 		case "activating", "active", "deactivating", "reloading":
 			return &baseActionResponse{interrupt: true}
 		}
-		if _, statErr := os.Stat(resultPath); statErr == nil {
+		if job.HasResult(dir) {
 			return &baseActionResponse{interrupt: true}
 		}
 		return &baseActionResponse{err: fmt.Errorf("could not run configuration update service: %w: %s", err, output)}

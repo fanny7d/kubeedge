@@ -27,8 +27,11 @@ import (
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
+	beehivecontext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
+	"github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/pkg/nodetask/actionflow"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
 )
@@ -85,6 +88,12 @@ func Start(ctx context.Context, statusChan <-chan model.Message) {
 					handler.Logger().Error(err, "failed to update node task status",
 						"job name", res.JobName, "node name", res.NodeName)
 					continue
+				}
+				if msg.IsSync() && res.ResourceType == operationsv1alpha2.ResourceConfigUpdateJob {
+					reply := model.NewMessage(msg.GetID()).
+						BuildRouter(modules.TaskManagerModuleName, "resource", "node/"+res.NodeName+"/"+res.String(), model.ResponseOperation).
+						FillBody(constants.MessageSuccessfulContent)
+					beehivecontext.Send(modules.CloudHubModuleName, *reply)
 				}
 			}
 		}

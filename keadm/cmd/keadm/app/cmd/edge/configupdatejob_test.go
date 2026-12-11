@@ -18,6 +18,7 @@ package edge
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,7 +29,7 @@ import (
 )
 
 func TestManagedConfigUpdateAppliesAndRestores(t *testing.T) {
-	const original = "# keep the exact bytes on rollback\nmodules:\n  edgeHub:\n    messageBurst: 60\n"
+	const config = "# keep the exact bytes on rollback\ndatabase:\n  dataSource: %s\nmodules:\n  taskManager:\n    enable: true\n  edged:\n    enable: false\n  edgeHub:\n    enable: true\n    messageBurst: 60\n"
 	tests := []struct {
 		name        string
 		settings    string
@@ -38,12 +39,14 @@ func TestManagedConfigUpdateAppliesAndRestores(t *testing.T) {
 		{name: "successful update", settings: "modules.edgeHub.messageBurst=61", restarts: 1},
 		{name: "failed restart", settings: "modules.edgeHub.messageBurst=61", failRestart: true, restarts: 2},
 		{name: "invalid value", settings: "modules.edgeHub.messageBurst=invalid"},
+		{name: "reject startup-invalid configuration", settings: "modules.edgeHub.messageBurst=-1"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			configPath := filepath.Join(dir, "edgecore.yaml")
 			backup := filepath.Join(dir, "config.backup")
+			original := fmt.Sprintf(config, filepath.Join(dir, "edgecore.db"))
 			require.NoError(t, os.WriteFile(configPath, []byte(original), 0640))
 			var restarts int
 			result := applyConfigUpdateJob(ConfigUpdateOptions{
@@ -63,7 +66,7 @@ func TestManagedConfigUpdateAppliesAndRestores(t *testing.T) {
 				}
 				return nil
 			})
-			require.Equal(t, test.restarts, restarts)
+			require.Equal(t, test.restarts, restarts, "%+v", result)
 			require.GreaterOrEqual(t, len(result), 2)
 			require.Equal(t, string(operations.ConfigUpdateJobActionBackUp), result[0].Action)
 			require.True(t, result[0].Succ)

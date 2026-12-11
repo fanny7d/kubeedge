@@ -31,7 +31,7 @@ func tryUpdateNodeUpgradeJobStatus(ctx context.Context, cli crdcliset.Interface,
 	// Get the node upgrade job.
 	job, err := cli.OperationsV1alpha2().NodeUpgradeJobs().Get(ctx, opts.JobName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to get node upgrade job %s, err: %v", opts.JobName, err)
+		return fmt.Errorf("failed to get node upgrade job %s: %w", opts.JobName, err)
 	}
 	if matches, err := opts.matchJob(job); !matches {
 		return err
@@ -92,7 +92,7 @@ func tryUpdateNodeUpgradeJobStatus(ctx context.Context, cli crdcliset.Interface,
 
 	_, err = cli.OperationsV1alpha2().NodeUpgradeJobs().UpdateStatus(ctx, job, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to update node upgrade job %s status, err: %v", opts.NodeName, err)
+		return fmt.Errorf("failed to update node upgrade job %s status: %w", opts.JobName, err)
 	}
 	return nil
 }

@@ -1035,6 +1035,9 @@ type MetaServer struct {
 	// DummyServer defines the IP address of dummy interface and port
 	// that MetaServer listen on for edge pods to connect, format: ip:port
 	DummyServer string `json:"dummyServer"`
+	// TLSServingCAFile is the trust bundle for a dedicated kubelet-serving signer.
+	// It defaults to the Kubernetes API CA. TLSCaFile still authenticates node clients.
+	TLSServingCAFile string `json:"tlsServingCAFile,omitempty"`
 }
 
 // ServiceBus indicates the ServiceBus module config

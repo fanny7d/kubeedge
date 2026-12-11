@@ -58,6 +58,26 @@ func (j Job) ResultPath(dir string) string {
 	return filepath.Join(dir, j.Key()+".json")
 }
 
+func (j Job) AcknowledgedPath(dir string) string {
+	return filepath.Join(dir, j.Key()+".done")
+}
+
+// HasResult prevents a duplicate dispatch from applying an already executed job.
+func (j Job) HasResult(dir string) bool {
+	for _, path := range []string{j.ResultPath(dir), j.AcknowledgedPath(dir)} {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ResultRetention allows upload after a reconnect even for jobs with a very
+// short cloud-side deadline. CloudCore owns the terminal timeout decision.
+func ResultRetention(timeout time.Duration) time.Duration {
+	return max(10*time.Minute, timeout)
+}
+
 // Result survives EdgeCore restarting while keadm is applying a configuration.
 type Result struct {
 	Job       Job

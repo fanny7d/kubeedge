@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
+	operations "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
 	reliableclient "github.com/kubeedge/api/client/clientset/versioned"
 	synclisters "github.com/kubeedge/api/client/listers/reliablesyncs/v1alpha1"
@@ -188,9 +189,15 @@ func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, inf
 		message.Router.Resource = fmt.Sprintf("node/%s/%s", info.NodeID, message.Router.Resource)
 		beehivecontext.Send(modules.RouterModuleName, *message)
 
+	case message.GetOperation() == taskmsg.OperationUpdateNodeActionStatus:
+		if !nodeTaskReportMatchesSession(message.GetResource(), info.NodeID) {
+			klog.Warningf("Ignoring node task status with invalid session identity, node: %s", info.NodeID)
+			return
+		}
+		beehivecontext.SendToGroup(modules.TaskManagerModuleGroup, *message)
+
 	case message.GetOperation() == taskutil.TaskPrePull ||
-		message.GetOperation() == taskutil.TaskUpgrade ||
-		message.GetOperation() == taskmsg.OperationUpdateNodeActionStatus:
+		message.GetOperation() == taskutil.TaskUpgrade:
 		beehivecontext.SendToGroup(modules.TaskManagerModuleGroup, *message)
 
 	case message.GetResource() == beehivemodel.ResourceTypeK8sCA:
@@ -205,6 +212,12 @@ func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, inf
 			klog.Errorf("Failed PubToController nodeID %s, message: %s, error: %v", info.NodeID, message.String(), err)
 		}
 	}
+}
+
+func nodeTaskReportMatchesSession(resource, nodeID string) bool {
+	report := taskmsg.ParseResource(resource)
+	return report.Check() == nil && report.APIVersion == operations.SchemeGroupVersion.String() &&
+		report.String() == resource && report.NodeName == nodeID
 }
 
 func (md *messageDispatcher) PubToController(info *model.HubInfo, msg *beehivemodel.Message) error {

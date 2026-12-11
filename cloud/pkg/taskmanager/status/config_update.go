@@ -30,7 +30,7 @@ import (
 func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface, opts TryUpdateStatusOptions) error {
 	job, err := cli.OperationsV1alpha2().ConfigUpdateJobs().Get(ctx, opts.JobName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to get configupdate job %s, err: %v", opts.JobName, err)
+		return fmt.Errorf("failed to get configupdate job %s: %w", opts.JobName, err)
 	}
 	if matches, err := opts.matchJob(job); !matches {
 		return err
@@ -46,6 +46,9 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 		}
 	}
 	if nodeStatus == nil {
+		if opts.ActionStatus != nil {
+			return nil
+		}
 		return fmt.Errorf("unable to match node task, invalid node name '%s'", opts.NodeName)
 	}
 	if matches, err := opts.matchNode(job.UID, nodeStatus.Phase, nodeStatus.LastActivityTime); !matches {
@@ -82,7 +85,7 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 
 	_, err = cli.OperationsV1alpha2().ConfigUpdateJobs().UpdateStatus(ctx, job, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to update configupdate job %s status, err: %v", opts.JobName, err)
+		return fmt.Errorf("failed to update configupdate job %s status: %w", opts.JobName, err)
 	}
 	return nil
 }

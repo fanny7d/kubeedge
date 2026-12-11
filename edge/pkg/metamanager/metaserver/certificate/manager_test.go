@@ -158,7 +158,7 @@ func writeTestCredentials(t *testing.T, directory string, credentials testCreden
 
 func newTestManager(t *testing.T, directory string, now time.Time) *ServerCertificateManager {
 	t.Helper()
-	manager, err := NewServerCertificateManager(nil, testNodeName, testIPs, directory)
+	manager, err := NewServerCertificateManager(nil, testNodeName, testIPs, directory, "")
 	if err != nil {
 		t.Fatalf("create certificate manager: %v", err)
 	}
@@ -489,5 +489,34 @@ func TestWaitForCertReadyRejectsMismatchedCachedIdentity(t *testing.T) {
 	err := manager.WaitForCertReady(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected lifecycle context deadline, got %v", err)
+	}
+}
+
+func TestDedicatedServingCAIsSeparateFromClientTrust(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	serving := newTestCredentials(t, now, servingCertificateOptions{})
+	apiCA := newTestCertificateAuthority(t, now)
+	writeTestCredentials(t, dir, testCredentials{servingPEM: serving.servingPEM, caPEM: apiCA.pem})
+	scm := newTestManager(t, dir, now)
+	if err := scm.validateCurrentServingCertificate(); err == nil {
+		t.Fatal("unconfigured separate serving CA was accepted")
+	}
+	scm.servingCAFile = filepath.Join(dir, "serving-ca.pem")
+	if err := os.WriteFile(scm.servingCAFile, serving.caPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scm.validateCurrentServingCertificate(); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := newVerifiedCAPool(apiCA.pem)
+	if err != nil || !expected.Equal(scm.ClientCAPool()) {
+		t.Fatal("serving trust must not be added to the client CA pool")
+	}
+	nextAPI := newTestCertificateAuthority(t, now)
+	scm.cloudConnected = func() bool { return true }
+	scm.fetchCA = func() ([]byte, error) { return nextAPI.pem, nil }
+	if scm.refreshCA() == nil {
+		t.Fatal("the API CA should refresh independently of the serving CA")
 	}
 }

@@ -73,15 +73,30 @@ func AtomicFileCopy(src, dst string) error {
 	}
 	defer source.Close()
 
-	return atomicWrite(dst, source, sourceFileStat.Mode().Perm())
+	return atomicWrite(dst, source, fileMode(sourceFileStat.Mode().Perm()))
 }
 
 // AtomicWriteFile replaces a file after its new contents have been written and synced.
 func AtomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	return atomicWrite(path, bytes.NewReader(data), mode)
+	return atomicWrite(path, bytes.NewReader(data), fileMode(mode))
 }
 
-func atomicWrite(dst string, source io.Reader, mode os.FileMode) error {
+// AtomicReplaceFile copies the original file's access metadata before replacing it.
+func AtomicReplaceFile(path string, data []byte, original *os.File) error {
+	info, err := original.Stat()
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, bytes.NewReader(data), func(newFile *os.File) error {
+		return preserveFileAccess(newFile, original, info)
+	})
+}
+
+func fileMode(mode os.FileMode) func(*os.File) error {
+	return func(file *os.File) error { return file.Chmod(mode) }
+}
+
+func atomicWrite(dst string, source io.Reader, setAccess func(*os.File) error) error {
 	destinationDir := filepath.Dir(dst)
 	temporary, err := os.CreateTemp(destinationDir, "."+filepath.Base(dst)+".kubeedge-upgrade-*")
 	if err != nil {
@@ -95,13 +110,13 @@ func atomicWrite(dst string, source io.Reader, mode os.FileMode) error {
 		}
 	}()
 
-	if err := temporary.Chmod(mode); err != nil {
-		_ = temporary.Close()
-		return fmt.Errorf("failed to set temporary destination mode for %s, err: %v", dst, err)
-	}
 	if _, err := io.Copy(temporary, source); err != nil {
 		_ = temporary.Close()
 		return fmt.Errorf("failed to write temporary destination for %s: %w", dst, err)
+	}
+	if err := setAccess(temporary); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("failed to set temporary destination access for %s: %w", dst, err)
 	}
 	if err := temporary.Sync(); err != nil {
 		_ = temporary.Close()

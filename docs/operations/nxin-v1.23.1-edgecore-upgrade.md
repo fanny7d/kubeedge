@@ -202,3 +202,11 @@ RBAC、复用 Pod token 或关闭 `requireAuthorization`。最终要求 `Check`�
 `.5` controller-manager 没有 leader election，不能以两个副本运行。如果它也必须
 回滚，要先把副本数恢复为 1，或在同一次受保护 Helm rollback 中原子恢复单副本和
 `.5` 镜像；CloudCore 回滚并不要求一并回滚仍健康的 `.6` controller-manager。
+
+### MetaServer 独立签发 CA
+
+如果集群的 `kubernetes.io/kubelet-serving` 使用独立签发 CA，在边缘节点部署该
+签发链的 PEM 信任包，并将 `modules.metaManager.metaServer.tlsServingCAFile` 指向
+该文件。MetaServer 和 `keadm ctl` 都使用这份信任包验证服务端证书。
+`tlsCaFile` 仍用于校验节点客户端证书。访问 MetaServer 的工作负载也需要信任
+独立的服务端签发链。共用 Kubernetes API CA 的部署可保留默认设置。

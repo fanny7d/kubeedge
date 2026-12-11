@@ -18,12 +18,15 @@ package status
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	kubetesting "k8s.io/client-go/testing"
 
 	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
 	crdfake "github.com/kubeedge/api/client/clientset/versioned/fake"
@@ -116,7 +119,17 @@ func TestNodeJobStatusPreservesJobIdentityAndTimeoutForEachJob(t *testing.T) {
 			release := TryUpdateStatusOptions{
 				JobName: meta.Name, JobUID: meta.UID, NodeName: node, Phase: ops.NodeTaskPhasePending, ReleaseClaim: true,
 			}
-			require.NoError(t, tt.update(ctx, client, release))
+			lostClaims := 0
+			client.PrependReactor("update", resource.Resource, func(action kubetesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() == "status" && lostClaims == 0 {
+					lostClaims++
+					return true, nil, apierrors.NewConflict(resource.GroupResource(), meta.Name, errors.New("concurrent task status write"))
+				}
+				return false, nil, nil
+			})
+			updater := StatusUpdater{tryUpdate: tt.update, crdcli: client}
+			require.NoError(t, updater.Update(ctx, release))
+			require.Equal(t, 1, lostClaims)
 			requireState(client, ops.NodeTaskPhasePending, false)
 			require.NoError(t, tt.update(ctx, client, start))
 
@@ -193,4 +206,15 @@ func TestConfigUpdateReplayKeepsOriginalAction(t *testing.T) {
 	stored, err := client.OperationsV1alpha2().ConfigUpdateJobs().Get(ctx, job.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, job.Status, stored.Status)
+}
+
+func TestConfigUpdateStatusAcknowledgesDeletedJobWithoutRetry(t *testing.T) {
+	client := crdfake.NewSimpleClientset()
+	updater := StatusUpdater{tryUpdate: tryUpdateConfigUpdateJobStatus, crdcli: client}
+	require.NoError(t, updater.Update(context.Background(), TryUpdateStatusOptions{
+		JobName: "deleted", JobUID: "original-uid", NodeName: "node-one",
+		Phase:        ops.NodeTaskPhaseSuccessful,
+		ActionStatus: &ops.ConfigUpdateJobActionStatus{Action: ops.ConfigUpdateJobActionUpdate, Status: metav1.ConditionTrue},
+	}))
+	require.Len(t, client.Actions(), 1)
 }
