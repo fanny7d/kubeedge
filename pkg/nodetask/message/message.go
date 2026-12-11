@@ -30,6 +30,9 @@ import (
 
 const (
 	OperationUpdateNodeActionStatus = "UpdateNodeActionStatus"
+	// OperationReportConfigUpdateStatus requests a persistent status acknowledgement.
+	// Viaduct clears the transport Sync flag for asynchronous writes.
+	OperationReportConfigUpdateStatus = "ReportConfigUpdateStatus"
 )
 
 // UpstreamMessage defines the upstream message content of the node job.

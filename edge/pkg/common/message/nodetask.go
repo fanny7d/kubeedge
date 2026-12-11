@@ -49,7 +49,7 @@ func ReportNodeTaskStatus(res taskmsg.Resource, msgbody taskmsg.UpstreamMessage)
 // On transport or server failure the caller retains the result for replay.
 func ReportConfigUpdateStatus(res taskmsg.Resource, body taskmsg.UpstreamMessage) error {
 	msg := model.NewMessage("").SetRoute(modules.EdgeHubModuleName, modules.HubGroup).
-		SetResourceOperation(res.String(), taskmsg.OperationUpdateNodeActionStatus).
+		SetResourceOperation(res.String(), taskmsg.OperationReportConfigUpdateStatus).
 		FillBody(body)
 	response, err := beehiveContext.SendSync(modules.EdgeHubModuleName, *msg, 5*time.Second)
 	if err != nil {

@@ -89,7 +89,7 @@ func Start(ctx context.Context, statusChan <-chan model.Message) {
 						"job name", res.JobName, "node name", res.NodeName)
 					continue
 				}
-				if msg.IsSync() && res.ResourceType == operationsv1alpha2.ResourceConfigUpdateJob {
+				if msg.GetOperation() == taskmsg.OperationReportConfigUpdateStatus && res.ResourceType == operationsv1alpha2.ResourceConfigUpdateJob {
 					reply := model.NewMessage(msg.GetID()).
 						BuildRouter(modules.TaskManagerModuleName, "resource", "node/"+res.NodeName+"/"+res.String(), model.ResponseOperation).
 						FillBody(constants.MessageSuccessfulContent)

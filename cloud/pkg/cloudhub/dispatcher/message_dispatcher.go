@@ -189,7 +189,8 @@ func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, inf
 		message.Router.Resource = fmt.Sprintf("node/%s/%s", info.NodeID, message.Router.Resource)
 		beehivecontext.Send(modules.RouterModuleName, *message)
 
-	case message.GetOperation() == taskmsg.OperationUpdateNodeActionStatus:
+	case message.GetOperation() == taskmsg.OperationUpdateNodeActionStatus ||
+		message.GetOperation() == taskmsg.OperationReportConfigUpdateStatus:
 		if !nodeTaskReportMatchesSession(message.GetResource(), info.NodeID) {
 			klog.Warningf("Ignoring node task status with invalid session identity, node: %s", info.NodeID)
 			return

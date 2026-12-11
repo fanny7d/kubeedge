@@ -118,9 +118,9 @@ func TestConfigUpdateAckWaitsForAppliedStatus(t *testing.T) {
 		JobName: "test-job~current-uid", NodeName: "node-one"}
 	var id string
 	for range 2 {
-		report := model.NewMessage("").SetResourceOperation(res.String(), taskmsg.OperationUpdateNodeActionStatus).
+		report := model.NewMessage("").SetResourceOperation(res.String(), taskmsg.OperationReportConfigUpdateStatus).
 			FillBody(taskmsg.UpstreamMessage{Action: string(ops.ConfigUpdateJobActionUpdate), Succ: true})
-		report.Header.Sync = true
+		// EdgeHub uses Viaduct async writes, which clear Header.Sync.
 		id = report.GetID()
 		statusChan <- *report
 	}
