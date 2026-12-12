@@ -140,12 +140,17 @@ func handleUpstreamMessage(
 	if err != nil && !errors.Is(err, executor.ErrExecutorNotExists) {
 		return fmt.Errorf("failed to get executor: %w", err)
 	}
-	if exec != nil {
-		exec.ReportTask(res.NodeName, upmsg.Action, isFinalAction)
+	if exec != nil && !isFinalAction {
+		exec.ReportTask(res.NodeName, upmsg.Action, false)
 	}
 
 	if err := handler.UpdateNodeTaskStatus(ctx, jobName, res.NodeName, uid, isFinalAction, upmsg); err != nil {
 		return fmt.Errorf("failed to update node task status: %w", err)
+	}
+	// A new claim checks persisted occupancy, so release the local slot only
+	// after the final status has been committed.
+	if exec != nil && isFinalAction {
+		exec.ReportTask(res.NodeName, upmsg.Action, true)
 	}
 	return nil
 }

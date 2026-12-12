@@ -29,6 +29,7 @@ import (
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	crdcliset "github.com/kubeedge/api/client/clientset/versioned"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
+	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
 	"github.com/kubeedge/kubeedge/pkg/nodetask"
 )
 
@@ -37,7 +38,10 @@ const (
 	UpdateStatusRetryDelay    = 200 * time.Millisecond
 )
 
-var errTaskNotPending = errors.New("node task is no longer pending")
+var (
+	errTaskNotPending   = errors.New("node task is no longer pending")
+	errConcurrencyLimit = errors.New("no free node task slot on this CloudCore replica")
+)
 
 // UpdateStatusOptions defines options for update status.
 type UpdateStatusOptions struct {
@@ -55,6 +59,8 @@ type TryUpdateStatusOptions struct {
 	JobUID types.UID
 	// Start claims a pending task before its first downstream message.
 	Start bool
+	// IsLocalNode identifies the sessions that share this replica's limit.
+	IsLocalNode func(string) bool
 	// ReleaseClaim returns a task that the transport never attempted to Pending.
 	ReleaseClaim bool
 	// CheckTimeout requires the persisted deadline to have elapsed before marking a task unknown.
@@ -84,6 +90,24 @@ func (opts TryUpdateStatusOptions) matchJob(job metav1.Object) (bool, error) {
 		return false, errTaskNotPending
 	}
 	return false, nil
+}
+
+// Recheck persisted occupancy on every claim, including resourceVersion
+// retries. Sessions may have moved since the executor's initial snapshot.
+func (opts TryUpdateStatusOptions) checkConcurrency(job wrap.NodeJob) error {
+	if !opts.Start || opts.IsLocalNode == nil {
+		return nil
+	}
+	remaining := max(1, job.Concurrency())
+	for _, task := range job.Tasks() {
+		if task.Phase() == operationsv1alpha2.NodeTaskPhaseInProgress && opts.IsLocalNode(task.NodeName()) {
+			remaining--
+			if remaining == 0 {
+				return errConcurrencyLimit
+			}
+		}
+	}
+	return nil
 }
 
 func (opts TryUpdateStatusOptions) matchNode(uid types.UID, phase operationsv1alpha2.NodeTaskPhase, activity *metav1.Time) (bool, error) {
@@ -177,7 +201,7 @@ func (u *StatusUpdater) Update(ctx context.Context, opts TryUpdateStatusOptions)
 				}
 				return retry.Unrecoverable(err)
 			}
-			if errors.Is(err, errTaskNotPending) {
+			if errors.Is(err, errTaskNotPending) || errors.Is(err, errConcurrencyLimit) {
 				return retry.Unrecoverable(err)
 			}
 			// A request with an uncertain write outcome may already have released

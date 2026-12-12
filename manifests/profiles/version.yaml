@@ -1,7 +1,7 @@
 # Default values for kubeedge.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
-appVersion: "1.23.0"
+appVersion: "1.23.1"
 
 cloudCore:
   replicaCount: 1
@@ -12,7 +12,7 @@ cloudCore:
   hostNetWork: true
   image:
     repository: "kubeedge/cloudcore"
-    tag: "v1.23.0"
+    tag: "v1.23.1"
     pullPolicy: "IfNotPresent"
     pullSecrets: []
   securityContext:
@@ -80,7 +80,7 @@ iptablesManager:
   hostNetWork: true
   image:
     repository: "kubeedge/iptables-manager"
-    tag: "v1.23.0"
+    tag: "v1.23.1"
     pullPolicy: "IfNotPresent"
     pullSecrets: []
   securityContext:
@@ -111,12 +111,9 @@ iptablesManager:
 
 controllerManager:
   enable: false
-  replicaCount: 2
+  replicaCount: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   podDisruptionBudget:
     enabled: true
     minAvailable: 1
@@ -135,7 +132,7 @@ controllerManager:
       failureThreshold: 3
   image:
     repository: "kubeedge/controller-manager"
-    tag: "v1.23.0"
+    tag: "v1.23.1"
     pullPolicy: "IfNotPresent"
     pullSecrets: []
   labels:
@@ -182,7 +179,7 @@ admission:
   certsSecretName: ""
   image:
     repository: "kubeedge/admission"
-    tag: "v1.23.0"
+    tag: "v1.23.1"
     pullPolicy: "IfNotPresent"
     pullSecrets: []
   labels:

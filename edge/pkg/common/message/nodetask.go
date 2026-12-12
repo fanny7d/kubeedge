@@ -55,7 +55,16 @@ func ReportConfigUpdateStatus(res taskmsg.Resource, body taskmsg.UpstreamMessage
 	if err != nil {
 		return err
 	}
-	if response.GetOperation() != model.ResponseOperation || response.GetContent() != constants.MessageSuccessfulContent {
+	return validateConfigUpdateAck(response)
+}
+
+func validateConfigUpdateAck(response model.Message) error {
+	// QUIC carries the response as bytes, while WebSocket decodes a string.
+	content, err := response.GetContentData()
+	if err != nil {
+		return fmt.Errorf("decode configuration update acknowledgement: %w", err)
+	}
+	if response.GetOperation() != model.ResponseOperation || string(content) != constants.MessageSuccessfulContent {
 		return fmt.Errorf("CloudCore did not acknowledge configuration update status")
 	}
 	return nil

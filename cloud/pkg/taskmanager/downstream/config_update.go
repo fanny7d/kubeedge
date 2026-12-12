@@ -114,6 +114,7 @@ func (h *ConfigUpdateJobHandler) UpdateNodeTaskStatus(
 		NodeName:     taskStatus.NodeName,
 		Phase:        taskStatus.Phase,
 		Reason:       taskStatus.Reason,
+		IsLocalNode:  hasLocalSession,
 		Start:        taskStatus.Phase == operationsv1alpha2.NodeTaskPhaseInProgress,
 		CheckTimeout: taskStatus.Phase == operationsv1alpha2.NodeTaskPhaseUnknown,
 		ReleaseClaim: taskStatus.Phase == operationsv1alpha2.NodeTaskPhasePending,

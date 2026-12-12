@@ -1,4 +1,5 @@
-{{- if .Values.cloudCore.podDisruptionBudget.enabled }}
+{{- $pdb := .Values.cloudCore.podDisruptionBudget | default dict | mergeOverwrite (dict "minAvailable" 1) }}
+{{- if $pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,7 +9,7 @@ metadata:
   labels: {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  minAvailable: {{ .Values.cloudCore.podDisruptionBudget.minAvailable }}
+  minAvailable: {{ $pdb.minAvailable }}
   selector:
     matchLabels:
       {{- with .Values.cloudCore.labels }}

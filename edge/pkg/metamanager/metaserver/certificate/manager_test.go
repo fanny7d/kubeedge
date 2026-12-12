@@ -35,7 +35,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+	certv1 "k8s.io/api/certificates/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 	clientcert "k8s.io/client-go/util/certificate"
 )
 
@@ -519,4 +523,98 @@ func TestDedicatedServingCAIsSeparateFromClientTrust(t *testing.T) {
 	if scm.refreshCA() == nil {
 		t.Fatal("the API CA should refresh independently of the serving CA")
 	}
+}
+
+func TestServingCARotationRequestsNewCertificate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	old := newTestCredentials(t, now, servingCertificateOptions{})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "old.pem"), old.servingPEM, 0600))
+	require.NoError(t, os.Symlink("old.pem", filepath.Join(dir, pairNamePrefix+"-current.pem")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, caFileName), old.caPEM, 0600))
+
+	client := fake.NewSimpleClientset()
+	manager, err := NewServerCertificateManager(client, testNodeName, testIPs, dir, "")
+	require.NoError(t, err)
+	manager.cloudConnected = func() bool { return true }
+	manager.retryInterval = 10 * time.Millisecond
+	root := newTestCertificateAuthority(t, now)
+	manager.fetchCA = func() ([]byte, error) { return root.pem, nil }
+	require.NoError(t, manager.validateCurrentServingCertificate())
+	original := manager.ServingCertificate()
+	require.NotNil(t, original)
+	manager.Start()
+	defer manager.Stop()
+	require.Nil(t, manager.refreshCA())
+	require.Same(t, original, manager.ServingCertificate())
+	cached, err := os.ReadFile(manager.caPath())
+	require.NoError(t, err)
+	require.Equal(t, old.caPEM, cached)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	requests := client.CertificatesV1().CertificateSigningRequests()
+	var request certv1.CertificateSigningRequest
+	require.Eventually(t, func() bool {
+		list, err := requests.List(ctx, metav1.ListOptions{})
+		if err != nil || len(list.Items) != 1 {
+			return false
+		}
+		request = list.Items[0]
+		return true
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, certv1.KubeletServingSignerName, request.Spec.SignerName)
+	block, _ := pem.Decode(request.Spec.Request)
+	require.NotNil(t, block)
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	require.NoError(t, err)
+	require.NoError(t, csr.CheckSignature())
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(3), Subject: csr.Subject, IPAddresses: csr.IPAddresses,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, template, root.certificate, csr.PublicKey, root.privateKey)
+	require.NoError(t, err)
+	request.Status.Conditions = []certv1.CertificateSigningRequestCondition{{Type: certv1.CertificateApproved}}
+	request.Status.Certificate = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})
+	_, err = requests.UpdateStatus(ctx, &request, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, manager.WaitForCertReady(ctx))
+	require.Equal(t, raw, manager.ServingCertificate().Certificate[0])
+	cached, err = os.ReadFile(manager.caPath())
+	require.NoError(t, err)
+	require.Equal(t, root.pem, cached)
+}
+
+func TestChangingDedicatedServingCAKeepsLastVerifiedPair(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	old := newTestCredentials(t, now, servingCertificateOptions{})
+	writeTestCredentials(t, dir, old)
+	manager := newTestManager(t, dir, now)
+	require.NoError(t, manager.validateCurrentServingCertificate())
+	oldPair := manager.ServingCertificate()
+	oldRoots := manager.ClientCAPool()
+	manager.servingCAFile = filepath.Join(dir, "serving-ca.pem")
+	require.NoError(t, os.WriteFile(manager.servingCAFile, newTestCertificateAuthority(t, now).pem, 0600))
+	manager.cloudConnected = func() bool { return true }
+	nextClientCA := newTestCertificateAuthority(t, now).pem
+	manager.fetchCA = func() ([]byte, error) { return nextClientCA, nil }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, manager.WaitForCAReady(ctx))
+	pool, err := newVerifiedCAPool(nextClientCA)
+	require.NoError(t, err)
+	manager.renewalRoots.Store(pool)
+	store := renewalStore{Store: manager.config.CertificateStore, manager: manager}
+	_, err = store.Update(old.servingPEM, old.servingPEM)
+	require.ErrorAs(t, err, new(x509.UnknownAuthorityError))
+	cached, err := os.ReadFile(manager.caPath())
+	require.NoError(t, err)
+	require.Equal(t, old.caPEM, cached)
+	require.Same(t, oldRoots, manager.ClientCAPool())
+	require.Same(t, oldPair, manager.ServingCertificate())
+	manager.now = func() time.Time { return oldPair.Leaf.NotAfter }
+	require.Nil(t, manager.ServingCertificate())
 }

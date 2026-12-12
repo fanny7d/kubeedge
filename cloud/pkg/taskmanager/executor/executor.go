@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
@@ -33,7 +34,6 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
 	"github.com/kubeedge/kubeedge/pkg/nodetask"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
-	"github.com/kubeedge/kubeedge/pkg/util/slices"
 )
 
 var (
@@ -101,8 +101,9 @@ type NodeTaskExecutor struct {
 	logger       logr.Logger
 	timeout      time.Duration
 
-	mu     sync.Mutex
-	active map[string]*runningNodeTask
+	mu        sync.Mutex
+	active    map[string]*runningNodeTask
+	recovered sets.Set[string]
 }
 
 type runningNodeTask struct {
@@ -123,10 +124,32 @@ func (executor *NodeTaskExecutor) Execute(ctx context.Context, connectedNodes []
 	stop := context.AfterFunc(ctx, executor.cancel)
 	defer stop()
 
+	local := sets.New(connectedNodes...)
+	// The informer and pending-job scan retry after completion, session
+	// movement or controller timeout. Do not restart the persisted timers.
+	tasks := executor.job.Tasks()
+	recovered := sets.New[string]()
+	for _, task := range tasks {
+		if task.Phase() == operationsv1alpha2.NodeTaskPhaseInProgress && local.Has(task.NodeName()) {
+			recovered.Insert(task.NodeName())
+		}
+	}
+	if recovered.Len() >= max(1, executor.job.Concurrency()) {
+		return
+	}
+	for range recovered {
+		if !executor.pool.Acquire(executor.ctx) {
+			return
+		}
+	}
+	executor.mu.Lock()
+	executor.recovered = recovered
+	executor.mu.Unlock()
+
 	var workers sync.WaitGroup
-	for _, task := range executor.job.Tasks() {
+	for _, task := range tasks {
 		// Another CloudCore replica may own the node session.
-		if !task.CanExecute() || !slices.In(connectedNodes, task.NodeName()) {
+		if !task.CanExecute() || !local.Has(task.NodeName()) {
 			continue
 		}
 		if !executor.pool.Acquire(executor.ctx) {
@@ -266,12 +289,37 @@ func (executor *NodeTaskExecutor) reportFailure(task wrap.NodeJobTask, phase ope
 	}
 }
 
+// ReconcileRecovered releases reservations when another replica receives
+// the final report, the controller times a task out, or its session moves.
+func (executor *NodeTaskExecutor) ReconcileRecovered(job wrap.NodeJob, local sets.Set[string]) {
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	if len(executor.recovered) == 0 {
+		return
+	}
+	for _, task := range job.Tasks() {
+		if task.Phase() != operationsv1alpha2.NodeTaskPhaseInProgress || !local.Has(task.NodeName()) {
+			executor.releaseRecovered(task.NodeName())
+		}
+	}
+}
+
+func (executor *NodeTaskExecutor) releaseRecovered(node string) {
+	if executor.recovered.Has(node) {
+		executor.recovered.Delete(node)
+		executor.pool.Release()
+	}
+}
+
 // ReportTask refreshes the deadline on a new action or completes an active node once.
 func (executor *NodeTaskExecutor) ReportTask(nodeName, action string, final bool) {
 	executor.mu.Lock()
 	defer executor.mu.Unlock()
 	run := executor.active[nodeName]
 	if run == nil {
+		if final {
+			executor.releaseRecovered(nodeName)
+		}
 		return
 	}
 	if final {

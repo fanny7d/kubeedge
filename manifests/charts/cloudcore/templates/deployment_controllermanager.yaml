@@ -11,12 +11,12 @@ metadata:
   name: kubeedge-controller-manager
   namespace: {{ .Release.Namespace }}
 spec:
-  replicas: {{ .Values.controllerManager.replicaCount }}
+  replicas: {{ get .Values.controllerManager "replicaCount" | toString | default "1" }}
   selector:
     {{- with .Values.controllerManager.labels }}
     matchLabels: {{- toYaml . | nindent 6 }}
     {{- end }}
-  {{- with .Values.controllerManager.strategy }}
+  {{- with .Values.controllerManager.strategy | default (dict "type" "Recreate") }}
   {{- if eq .type "Recreate" }}
   strategy:
     type: Recreate
@@ -42,27 +42,33 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-          {{- if .Values.controllerManager.healthProbes.enabled }}
+          {{- $probes := .Values.controllerManager.healthProbes | default dict }}
+          {{- if $probes.enabled }}
+          {{- $port := $probes.port | default 9001 }}
+          {{- $live := $probes.liveness | default dict | mergeOverwrite (dict "initialDelaySeconds" 15 "periodSeconds" 10 "timeoutSeconds" 2 "failureThreshold" 6) }}
+          {{- $ready := $probes.readiness | default dict | mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 5 "timeoutSeconds" 2 "failureThreshold" 3) }}
+          args:
+            - "--health-probe-bind-address=:{{ $port }}"
           ports:
             - name: health
-              containerPort: {{ .Values.controllerManager.healthProbes.port }}
+              containerPort: {{ $port }}
               protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz
               port: health
-            initialDelaySeconds: {{ .Values.controllerManager.healthProbes.liveness.initialDelaySeconds }}
-            periodSeconds: {{ .Values.controllerManager.healthProbes.liveness.periodSeconds }}
-            timeoutSeconds: {{ .Values.controllerManager.healthProbes.liveness.timeoutSeconds }}
-            failureThreshold: {{ .Values.controllerManager.healthProbes.liveness.failureThreshold }}
+            initialDelaySeconds: {{ $live.initialDelaySeconds }}
+            periodSeconds: {{ $live.periodSeconds }}
+            timeoutSeconds: {{ $live.timeoutSeconds }}
+            failureThreshold: {{ $live.failureThreshold }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: health
-            initialDelaySeconds: {{ .Values.controllerManager.healthProbes.readiness.initialDelaySeconds }}
-            periodSeconds: {{ .Values.controllerManager.healthProbes.readiness.periodSeconds }}
-            timeoutSeconds: {{ .Values.controllerManager.healthProbes.readiness.timeoutSeconds }}
-            failureThreshold: {{ .Values.controllerManager.healthProbes.readiness.failureThreshold }}
+            initialDelaySeconds: {{ $ready.initialDelaySeconds }}
+            periodSeconds: {{ $ready.periodSeconds }}
+            timeoutSeconds: {{ $ready.timeoutSeconds }}
+            failureThreshold: {{ $ready.failureThreshold }}
           {{- end }}
           {{- with .Values.controllerManager.resources }}
           resources: {{ toYaml . | nindent 12 }}

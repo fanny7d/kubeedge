@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
 	"github.com/kubeedge/beehive/pkg/core/model"
@@ -235,4 +236,47 @@ func TestExecutorRequeuesWhenSessionDisappearsBeforeSend(t *testing.T) {
 
 	require.Equal(t, taskUpdate{"node", ops.NodeTaskPhaseInProgress}, receive(t, updates))
 	require.Equal(t, taskUpdate{"node", ops.NodeTaskPhasePending}, receive(t, updates))
+}
+
+func TestExecutorRecoversLocalConcurrencyAfterRestart(t *testing.T) {
+	for _, resource := range []string{ops.ResourceConfigUpdateJob, ops.ResourceNodeUpgradeJob, ops.ResourceImagePrePullJob} {
+		t.Run(resource, func(t *testing.T) {
+			job := executorTestJob(t, resource, "restart", "pending", "running", "remote")
+			job.Tasks()[1].SetPhase(ops.NodeTaskPhaseInProgress)
+			job.Tasks()[2].SetPhase(ops.NodeTaskPhaseInProgress)
+			_, sent, updates, done := startExecutor(t, job, "running", "pending")
+			receive(t, done)
+			require.Empty(t, sent)
+			require.Empty(t, updates)
+
+			// A controller timeout or final report frees only the local slot.
+			job.Tasks()[1].SetPhase(ops.NodeTaskPhaseUnknown)
+			next, sent, updates, done := startExecutor(t, job, "running", "pending")
+			require.Equal(t, taskUpdate{"pending", ops.NodeTaskPhaseInProgress}, receive(t, updates))
+			msg := receive(t, sent)
+			require.Equal(t, "pending", taskmsg.ParseResource(msg.GetResource()).NodeName)
+			next.ReportTask("pending", "done", true)
+			receive(t, done)
+			require.Empty(t, sent)
+		})
+	}
+}
+
+func TestRecoveredSlotReleasedDuringExecution(t *testing.T) {
+	job := executorTestJob(t, ops.ResourceNodeUpgradeJob, "partial-recovery", "a", "b", "c")
+	job.GetObject().(*ops.NodeUpgradeJob).Spec.Concurrency = 2
+	job.Tasks()[0].SetPhase(ops.NodeTaskPhaseInProgress)
+	snapshot, err := wrap.WithEventObj(job.GetObject())
+	require.NoError(t, err)
+	exec, sent, _, done := startExecutor(t, job, "a", "b", "c")
+	first := receive(t, sent)
+	require.Equal(t, "b", taskmsg.ParseResource(first.GetResource()).NodeName)
+	require.Empty(t, sent)
+	snapshot.Tasks()[0].SetPhase(ops.NodeTaskPhaseUnknown)
+	exec.ReconcileRecovered(snapshot, sets.New("a", "b", "c"))
+	second := receive(t, sent)
+	require.Equal(t, "c", taskmsg.ParseResource(second.GetResource()).NodeName)
+	exec.ReportTask("b", "Upgrade", true)
+	exec.ReportTask("c", "Upgrade", true)
+	receive(t, done)
 }

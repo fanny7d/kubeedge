@@ -397,7 +397,7 @@ func (ls *MetaServer) makeTLSConfig() (*tls.Config, error) {
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.VerifyClientCertIfGiven,
 		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			cert := ls.serverCeriticateManager.Current()
+			cert := ls.serverCeriticateManager.ServingCertificate()
 			if cert == nil {
 				return nil, fmt.Errorf("no serving certificate available for the kubelet")
 			}

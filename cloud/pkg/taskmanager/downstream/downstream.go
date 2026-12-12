@@ -106,6 +106,17 @@ func MustGetHandlerWithObj(obj any) (DownstreamHandler, error) {
 	return downstreamHandler, nil
 }
 
+// hasLocalSession checks ownership at claim time, including reconnects
+// since this executor took its initial session snapshot.
+func hasLocalSession(node string) bool {
+	sm, err := cloudhub.GetSessionManager()
+	if err != nil {
+		return false
+	}
+	_, ok := sm.NodeSessions.Load(node)
+	return ok
+}
+
 // Start starts the downstream handlers.
 func Start(ctx context.Context) {
 	for _, handler := range downstreamHandlers {
@@ -189,7 +200,9 @@ func dispatchJob(ctx context.Context, handler DownstreamHandler, job wrap.NodeJo
 		exec, loaded, err := executor.NewNodeTaskExecutor(ctx, job, handler.UpdateNodeTaskStatus, send)
 		if err != nil {
 			logger.Error(err, "failed to create node task executor")
-		} else if !loaded {
+		} else if loaded {
+			exec.ReconcileRecovered(job, localNodes)
+		} else {
 			logger.V(1).Info("execute the node task")
 			go exec.Execute(ctx, connected)
 		}

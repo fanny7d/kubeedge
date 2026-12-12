@@ -21,15 +21,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	certificates "k8s.io/api/certificates/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/cert"
@@ -54,6 +57,9 @@ const (
 
 type ServerCertificateManager struct {
 	certificate.Manager
+	managerMu sync.RWMutex
+	config    certificate.Config
+	stopped   bool
 
 	nodeName      types.NodeName
 	ips           []net.IP
@@ -65,7 +71,13 @@ type ServerCertificateManager struct {
 	fetchCA        func() ([]byte, error)
 	retryInterval  time.Duration
 	remoteCASynced atomic.Bool
-	clientRoots    atomic.Pointer[x509.CertPool]
+	verified       atomic.Pointer[verifiedCredentials]
+	renewalRoots   atomic.Pointer[x509.CertPool]
+}
+
+type verifiedCredentials struct {
+	roots   *x509.CertPool
+	serving *tls.Certificate
 }
 
 func NewServerCertificateManager(
@@ -98,7 +110,7 @@ func NewServerCertificateManager(
 		}
 	}
 
-	m, err := certificate.NewManager(&certificate.Config{
+	config := certificate.Config{
 		Name:        fmt.Sprintf("metaserver-csr-%s", nodeName),
 		ClientsetFn: clientsetFn,
 		GetTemplate: getTemplate,
@@ -109,13 +121,15 @@ func NewServerCertificateManager(
 			certificates.UsageServerAuth,
 		},
 		CertificateStore: certificateStore,
-	})
+	}
+	m, err := certificate.NewManager(&config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize server certificate manager: %v", err)
 	}
 
 	scm := &ServerCertificateManager{
 		Manager:        m,
+		config:         config,
 		nodeName:       nodeName,
 		ips:            append([]net.IP(nil), ips...),
 		certDirectory:  certDirectory,
@@ -126,6 +140,96 @@ func NewServerCertificateManager(
 	}
 	scm.fetchCA = scm.getKubeAPIServerCA
 	return scm, nil
+}
+
+// A CA change does not change the CSR template. Hide the stale pair from
+// client-go at bootstrap to request a new one without deleting the old files.
+type renewalStore struct {
+	certificate.Store
+	manager *ServerCertificateManager
+}
+
+func (s renewalStore) Current() (*tls.Certificate, error) {
+	err := certificate.NoCertKeyError("MetaServer serving CA changed")
+	return nil, &err
+}
+
+func (s renewalStore) Update(certPEM, keyPEM []byte) (*tls.Certificate, error) {
+	if roots := s.manager.renewalRoots.Load(); roots != nil {
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.manager.validateServingCertificateWithRoots(&pair, roots); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.Update(certPEM, keyPEM)
+}
+
+func (scm *ServerCertificateManager) renewForCA(current *tls.Certificate, roots *x509.CertPool) {
+	scm.managerMu.Lock()
+	defer scm.managerMu.Unlock()
+	if scm.stopped || scm.config.ClientsetFn == nil || scm.Manager.Current() != current {
+		return
+	}
+	config := scm.config
+	// The previous CSR may still exist and belongs to a different private key.
+	config.Name = "metaserver-csr-" + string(uuid.NewUUID())
+	config.CertificateStore = renewalStore{Store: config.CertificateStore, manager: scm}
+	next, err := certificate.NewManager(&config)
+	if err != nil {
+		klog.Errorf("initialize MetaServer certificate renewal: %v", err)
+		return
+	}
+	scm.renewalRoots.Store(roots)
+	scm.Manager.Stop()
+	scm.Manager = next
+	next.Start()
+}
+
+func (scm *ServerCertificateManager) Start() {
+	scm.managerMu.RLock()
+	defer scm.managerMu.RUnlock()
+	if !scm.stopped {
+		scm.Manager.Start()
+	}
+}
+
+func (scm *ServerCertificateManager) ServerHealthy() bool {
+	scm.managerMu.RLock()
+	defer scm.managerMu.RUnlock()
+	return scm.Manager.ServerHealthy()
+}
+
+func (scm *ServerCertificateManager) Stop() {
+	scm.managerMu.Lock()
+	defer scm.managerMu.Unlock()
+	scm.stopped = true
+	scm.Manager.Stop()
+}
+
+func (scm *ServerCertificateManager) Current() *tls.Certificate {
+	scm.managerMu.RLock()
+	defer scm.managerMu.RUnlock()
+	return scm.Manager.Current()
+}
+
+// ServingCertificate keeps the last verified pair available during renewal.
+// Never serve an expired fallback or publish a new leaf before verification.
+func (scm *ServerCertificateManager) ServingCertificate() *tls.Certificate {
+	current := scm.Current()
+	credentials := scm.verified.Load()
+	if credentials == nil {
+		return nil
+	}
+	if current != nil && current != credentials.serving && scm.validateServingCertificateWithRoots(current, credentials.roots) == nil {
+		return current
+	}
+	if leaf := credentials.serving.Leaf; leaf != nil && scm.now().Before(leaf.NotAfter) {
+		return credentials.serving
+	}
+	return nil
 }
 
 func (scm *ServerCertificateManager) caPath() string {
@@ -166,20 +270,25 @@ func (scm *ServerCertificateManager) validateCurrentServingCertificate() error {
 	if err != nil {
 		return err
 	}
-	if err := scm.validateCurrentServingCertificateWithRoots(roots); err != nil {
+	current := scm.Current()
+	if err := scm.validateServingCertificateWithRoots(current, roots); err != nil {
 		return err
 	}
-	scm.clientRoots.Store(roots)
+	scm.publish(current, roots)
 	return nil
 }
 
 // ClientCAPool returns the current published client trust pool. Callers must not modify it.
 func (scm *ServerCertificateManager) ClientCAPool() *x509.CertPool {
-	return scm.clientRoots.Load()
+	if credentials := scm.verified.Load(); credentials != nil {
+		return credentials.roots
+	}
+	return nil
 }
 
-func (scm *ServerCertificateManager) validateCurrentServingCertificateWithRoots(roots *x509.CertPool) error {
-	return scm.validateServingCertificateWithRoots(scm.Current(), roots)
+func (scm *ServerCertificateManager) publish(current *tls.Certificate, roots *x509.CertPool) {
+	scm.verified.Store(&verifiedCredentials{roots: roots, serving: current})
+	scm.renewalRoots.Store(nil)
 }
 
 func (scm *ServerCertificateManager) validateServingCertificateWithRoots(current *tls.Certificate, roots *x509.CertPool) error {
@@ -296,6 +405,18 @@ func (scm *ServerCertificateManager) WaitForCAReady(ctx context.Context) error {
 			klog.Errorf("get k8s CA failed, %v", err)
 			return false, nil
 		}
+		// When replacing an existing pair, defer publishing the new CA
+		// until refreshCA has verified a matching serving certificate.
+		if current := scm.Current(); current != nil {
+			roots, err := newVerifiedCAPool(content)
+			if err != nil {
+				klog.Errorf("downloaded k8s CA is invalid, %v", err)
+				return false, nil
+			}
+			if scm.validateServingCertificateWithRoots(current, roots) != nil {
+				return true, nil
+			}
+		}
 		if err := scm.writeCAAtomically(content); err != nil {
 			klog.Errorf("downloaded k8s CA is invalid, %v", err)
 			return false, nil
@@ -331,7 +452,12 @@ func (scm *ServerCertificateManager) WatchCA(ctx context.Context) {
 			return
 		}
 		current := scm.Current()
-		if current != nil && current != syncedCertificate {
+		if current != nil && current == syncedCertificate && scm.servingCAFile != "" {
+			if err := scm.validateServingCertificateWithRoots(current, scm.ClientCAPool()); err != nil {
+				syncedCertificate = nil
+			}
+		}
+		if current != syncedCertificate || scm.renewalRoots.Load() != nil {
 			if verified := scm.refreshCA(); verified != nil {
 				syncedCertificate = verified
 			}
@@ -341,7 +467,7 @@ func (scm *ServerCertificateManager) WatchCA(ctx context.Context) {
 
 func (scm *ServerCertificateManager) refreshCA() *tls.Certificate {
 	current := scm.Current()
-	if !scm.cloudConnected() || current == nil {
+	if !scm.cloudConnected() || (current == nil && scm.renewalRoots.Load() == nil) {
 		return nil
 	}
 	content, err := scm.fetchCA()
@@ -354,7 +480,16 @@ func (scm *ServerCertificateManager) refreshCA() *tls.Certificate {
 		klog.Errorf("refreshed k8s CA is invalid: %v", err)
 		return nil
 	}
+	if current == nil {
+		// The signer may change again while the CSR is pending.
+		scm.renewalRoots.Store(roots)
+		return nil
+	}
 	if err := scm.validateServingCertificateWithRoots(current, roots); err != nil {
+		var unknownCA x509.UnknownAuthorityError
+		if errors.As(err, &unknownCA) {
+			scm.renewForCA(current, roots)
+		}
 		klog.V(2).Infof("Waiting for a MetaServer serving certificate that verifies with the refreshed CA: %v", err)
 		return nil
 	}
@@ -362,7 +497,7 @@ func (scm *ServerCertificateManager) refreshCA() *tls.Certificate {
 		klog.Errorf("store refreshed k8s CA failed: %v", err)
 		return nil
 	}
-	scm.clientRoots.Store(roots)
+	scm.publish(current, roots)
 	scm.remoteCASynced.Store(true)
 	return current
 }

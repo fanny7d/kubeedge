@@ -17,8 +17,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/translator"
 )
 
 func TestBuildMsg(t *testing.T) {
@@ -197,4 +199,22 @@ func TestParseResourceEdge(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigUpdateAckAcrossTransports(t *testing.T) {
+	response := model.NewMessage("request").SetResourceOperation("job", model.ResponseOperation).FillBody("OK")
+	require.NoError(t, validateConfigUpdateAck(*response))
+
+	codec := translator.NewTran()
+	encoded, err := codec.Encode(response)
+	require.NoError(t, err)
+	var decoded model.Message
+	require.NoError(t, codec.Decode(encoded, &decoded))
+	require.Equal(t, []byte("OK"), decoded.GetContent())
+	require.NoError(t, validateConfigUpdateAck(decoded))
+
+	decoded.FillBody([]byte("failure"))
+	require.Error(t, validateConfigUpdateAck(decoded))
+	response.SetResourceOperation("job", model.QueryOperation)
+	require.Error(t, validateConfigUpdateAck(*response))
 }

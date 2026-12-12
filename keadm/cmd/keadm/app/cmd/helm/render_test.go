@@ -5,7 +5,10 @@ import (
 	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/chart"
+
+	"github.com/kubeedge/kubeedge/manifests"
 )
 
 // TestNewGenericRenderer tests the creation of a new Renderer instance
@@ -182,4 +185,42 @@ func TestGetFilesRecursive(t *testing.T) {
 	assert.Contains(t, files, "root/file1.txt")
 	assert.Contains(t, files, "root/dir/file2.txt")
 	assert.Contains(t, files, "root/dir/subdir/file3.txt")
+}
+
+func TestControllerProfileAndReusedValues(t *testing.T) {
+	profile, err := MergeProfileValues("profiles/version.yaml", []string{
+		"controllerManager.enable=true", "controllerManager.healthProbes.port=9123",
+	})
+	require.NoError(t, err)
+	renderer := NewGenericRenderer(manifests.BuiltinOrDir(""), "charts/cloudcore", "cloudcore", "kubeedge", profile, true)
+	require.NoError(t, renderer.LoadChart())
+	render := func() string {
+		output, err := renderer.RenderManifestFiltered(func(name string) bool {
+			return name == "templates/deployment_controllermanager.yaml" ||
+				name == "templates/pdb_controllermanager.yaml" || name == "templates/pdb_cloudcore.yaml"
+		})
+		require.NoError(t, err)
+		require.Contains(t, output, "replicas: 1")
+		require.Contains(t, output, "type: Recreate")
+		require.NotContains(t, output, "rollingUpdate:")
+		return output
+	}
+	output := render()
+	require.Contains(t, output, "kubeedge/controller-manager:v1.23.1")
+	require.Contains(t, output, "--health-probe-bind-address=:9123")
+	require.Contains(t, output, "containerPort: 9123")
+	require.Contains(t, output, "kind: PodDisruptionBudget")
+
+	// Helm --reuse-values replaces chart defaults with the previous chart's values.
+	renderer.profileValsMap = nil
+	controller := renderer.chart.Values["controllerManager"].(map[string]interface{})
+	controller["enable"] = true
+	for _, name := range []string{"replicaCount", "strategy", "podDisruptionBudget", "healthProbes"} {
+		delete(controller, name)
+	}
+	delete(renderer.chart.Values["cloudCore"].(map[string]interface{}), "podDisruptionBudget")
+	output = render()
+	require.NotContains(t, output, "kind: PodDisruptionBudget")
+	require.NotContains(t, output, "livenessProbe:")
+	require.NotContains(t, output, "health-probe-bind-address")
 }

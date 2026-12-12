@@ -25,6 +25,7 @@ import (
 
 	operationsv1alpha2 "github.com/kubeedge/api/apis/operations/v1alpha2"
 	crdcliset "github.com/kubeedge/api/client/clientset/versioned"
+	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
 )
 
 func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface, opts TryUpdateStatusOptions) error {
@@ -52,6 +53,9 @@ func tryUpdateConfigUpdateJobStatus(ctx context.Context, cli crdcliset.Interface
 		return fmt.Errorf("unable to match node task, invalid node name '%s'", opts.NodeName)
 	}
 	if matches, err := opts.matchNode(job.UID, nodeStatus.Phase, nodeStatus.LastActivityTime); !matches {
+		return err
+	}
+	if err := opts.checkConcurrency(wrap.NewConfigUpdateJob(job)); err != nil {
 		return err
 	}
 	var lastActionTime string

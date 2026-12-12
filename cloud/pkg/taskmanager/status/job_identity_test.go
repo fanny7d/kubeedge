@@ -218,3 +218,26 @@ func TestConfigUpdateStatusAcknowledgesDeletedJobWithoutRetry(t *testing.T) {
 	}))
 	require.Len(t, client.Actions(), 1)
 }
+
+func TestClaimRechecksLocalConcurrencyAfterConflict(t *testing.T) {
+	job := &ops.NodeUpgradeJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "restart", UID: "uid"},
+		Status: ops.NodeUpgradeJobStatus{NodeStatus: []ops.NodeUpgradeJobNodeTaskStatus{
+			{NodeName: "a", Phase: ops.NodeTaskPhasePending},
+			{NodeName: "b", Phase: ops.NodeTaskPhasePending},
+		}},
+	}
+	client := crdfake.NewSimpleClientset(job)
+	client.PrependReactor("update", "nodeupgradejobs", func(action kubetesting.Action) (bool, runtime.Object, error) {
+		res := action.GetResource()
+		job.Status.NodeStatus[0].Phase = ops.NodeTaskPhaseInProgress
+		require.NoError(t, client.Tracker().Update(res, job, ""))
+		return true, nil, apierrors.NewConflict(res.GroupResource(), job.Name, errors.New("another claim"))
+	})
+	updater := StatusUpdater{tryUpdate: tryUpdateNodeUpgradeJobStatus, crdcli: client}
+	err := updater.Update(context.Background(), TryUpdateStatusOptions{
+		JobName: job.Name, JobUID: job.UID, NodeName: "b", Start: true,
+		Phase: ops.NodeTaskPhaseInProgress, IsLocalNode: func(string) bool { return true },
+	})
+	require.ErrorIs(t, err, errConcurrencyLimit)
+}
