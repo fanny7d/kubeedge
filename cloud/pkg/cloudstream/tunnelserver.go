@@ -22,8 +22,8 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -52,7 +52,7 @@ type TunnelServer struct {
 	upgrader  websocket.Upgrader
 	sync.Mutex
 	sessions      map[string]*Session
-	nodeNameIP    sync.Map
+	byIP          map[string]map[*Session]struct{}
 	tunnelPort    int
 	kubeClient    v1.CoreV1Interface
 	retrySleep    time.Duration
@@ -74,6 +74,7 @@ func newTunnelServerWithClient(tunnelPort int, kubeClient v1.CoreV1Interface, re
 	return &TunnelServer{
 		container:     restful.NewContainer(),
 		sessions:      make(map[string]*Session),
+		byIP:          make(map[string]map[*Session]struct{}),
 		tunnelPort:    tunnelPort,
 		kubeClient:    kubeClient,
 		retrySleep:    retrySleep,
@@ -100,36 +101,66 @@ func (s *TunnelServer) installDefaultHandler() {
 	s.container.Add(ws)
 }
 
-func (s *TunnelServer) addSession(key string, session *Session) {
+// 节点名是主键。多个现场可能使用相同的内网 IP，不能相互覆盖或串流。
+func (s *TunnelServer) register(session *Session) {
 	s.Lock()
-	s.sessions[key] = session
+	old := s.sessions[session.sessionID]
+	if old != nil {
+		s.removeLocked(old)
+	}
+	session.server = s
+	s.sessions[session.sessionID] = session
+	ip := session.internalIP
+	if ip != "" {
+		if s.byIP[ip] == nil {
+			s.byIP[ip] = make(map[*Session]struct{})
+		}
+		s.byIP[ip][session] = struct{}{}
+	}
 	s.Unlock()
+	// 旧连接退出时会再次注销，只能删除仍指向自身的索引。
+	if old != nil && old != session {
+		old.Close()
+	}
 }
 
-func (s *TunnelServer) getSession(id string) (*Session, bool) {
+func (s *TunnelServer) unregister(session *Session) {
 	s.Lock()
 	defer s.Unlock()
-	sess, ok := s.sessions[id]
-	return sess, ok
+	s.removeLocked(session)
 }
 
-func (s *TunnelServer) addNodeIP(node, ip string) {
-	s.nodeNameIP.Store(node, ip)
-}
-
-func (s *TunnelServer) getNodeIP(node string) (string, bool) {
-	ip, ok := s.nodeNameIP.Load(node)
-	if !ok {
-		return "", ok
+func (s *TunnelServer) removeLocked(session *Session) {
+	if s.sessions[session.sessionID] == session {
+		delete(s.sessions, session.sessionID)
 	}
-	return ip.(string), ok
+	ip := session.internalIP
+	delete(s.byIP[ip], session)
+	if len(s.byIP[ip]) == 0 {
+		delete(s.byIP, ip)
+	}
+}
+
+func (s *TunnelServer) getSession(key string) (*Session, bool) {
+	s.Lock()
+	defer s.Unlock()
+	session := s.sessions[key]
+	if session == nil && len(s.byIP[key]) == 1 {
+		for candidate := range s.byIP[key] {
+			session = candidate
+		}
+	}
+	if session == nil || session.tunnelClosed.Load() {
+		return nil, false
+	}
+	return session, true
 }
 
 func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 	hostNameOverride := r.HeaderParameter(stream.SessionKeyHostNameOverride)
 	internalIP := r.HeaderParameter(stream.SessionKeyInternalIP)
 	if internalIP == "" {
-		internalIP = strings.Split(r.Request.RemoteAddr, ":")[0]
+		internalIP, _, _ = net.SplitHostPort(r.Request.RemoteAddr)
 	}
 	con, err := s.upgrader.Upgrade(w, r.Request, nil)
 	if err != nil {
@@ -143,8 +174,10 @@ func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 		apiServerConn: make(map[uint64]APIServerConnection),
 		apiConnlock:   &sync.RWMutex{},
 		sessionID:     hostNameOverride,
+		internalIP:    internalIP,
 	}
 
+	defer session.Close()
 	err = s.updateNodeKubeletEndpoint(hostNameOverride)
 	if err != nil {
 		msg := stream.NewMessage(0, stream.MessageTypeCloseConnect, []byte(err.Error()))
@@ -155,9 +188,15 @@ func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 		}
 		return
 	}
-	s.addSession(hostNameOverride, session)
-	s.addSession(internalIP, session)
-	s.addNodeIP(hostNameOverride, internalIP)
+	// EdgeStream 每 5 秒发送 Ping。首次收到后才启用超时，兼容无心跳的旧客户端。
+	pong := con.PingHandler()
+	con.SetPingHandler(func(data string) error {
+		if err := con.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			return err
+		}
+		return pong(data)
+	})
+	s.register(session)
 	session.Serve()
 }
 

@@ -93,19 +93,12 @@ func TestSetEdgePeerDone_Log(t *testing.T) {
 	logsConn := &ContainerLogsConnection{
 		MessageID:    1,
 		edgePeerStop: make(chan struct{}),
-		closeChan:    make(chan bool),
 	}
 
-	go func() {
-		logsConn.SetEdgePeerDone()
-	}()
-
-	select {
-	case <-logsConn.edgePeerStop:
-		assert.True(true)
-	case <-logsConn.closeChan:
-		assert.Fail("Expected edgePeerStop to receive but got closeChan")
-	}
+	logsConn.SetEdgePeerDone()
+	logsConn.SetEdgePeerDone()
+	_, open := <-logsConn.EdgePeerDone()
+	assert.False(open)
 }
 
 func TestEdgePeerDone_Log(t *testing.T) {

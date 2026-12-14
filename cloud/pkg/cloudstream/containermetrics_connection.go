@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 
 	"github.com/emicklei/go-restful"
 	"k8s.io/klog/v2"
@@ -39,7 +40,7 @@ type ContainerMetricsConnection struct {
 	writer       io.Writer
 	session      *Session
 	edgePeerStop chan struct{}
-	closeChan    chan bool
+	peerDoneOnce sync.Once
 }
 
 func (ms *ContainerMetricsConnection) String() string {
@@ -59,12 +60,8 @@ func (ms *ContainerMetricsConnection) GetMessageID() uint64 {
 }
 
 func (ms *ContainerMetricsConnection) SetEdgePeerDone() {
-	select {
-	case <-ms.closeChan:
-		return
-	case ms.EdgePeerDone() <- struct{}{}:
-		klog.V(6).Infof("success send channel deleting connection with messageID %v", ms.MessageID)
-	}
+	// 正常结束和隧道断开可能同时到达，通知不能阻塞隧道读写。
+	ms.peerDoneOnce.Do(func() { close(ms.edgePeerStop) })
 }
 
 func (ms *ContainerMetricsConnection) EdgePeerDone() chan struct{} {
@@ -95,36 +92,7 @@ func (ms *ContainerMetricsConnection) SendConnection() (stream.EdgedConnection, 
 }
 
 func (ms *ContainerMetricsConnection) Serve() error {
-	defer func() {
-		close(ms.closeChan)
-		klog.Infof("%s end successful", ms.String())
-	}()
-
-	// first send connect message
-	if _, err := ms.SendConnection(); err != nil {
-		klog.Errorf("%s send %s info error %v", ms.String(), stream.MessageTypeMetricConnect, err)
-		return err
-	}
-
-	for {
-		select {
-		case <-ms.ctx.Done():
-			// if apiserver request end, send close message to edge
-			msg := stream.NewMessage(ms.MessageID, stream.MessageTypeRemoveConnect, nil)
-			for retry := 0; retry < 3; retry++ {
-				if err := ms.WriteToTunnel(msg); err != nil {
-					klog.Warningf("%v send %s message to edge error %v", ms, msg.MessageType, err)
-				} else {
-					break
-				}
-			}
-			klog.Infof("%s send close message to edge successfully", ms.String())
-			return nil
-		case <-ms.EdgePeerDone():
-			klog.V(6).Infof("%s find edge peer done, so stop this connection", ms.String())
-			return fmt.Errorf("%s find edge peer done, so stop this connection", ms.String())
-		}
-	}
+	return serveReadConnection(ms.ctx, ms.session, ms, nil)
 }
 
 var _ APIServerConnection = &ContainerMetricsConnection{}

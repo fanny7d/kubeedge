@@ -184,7 +184,7 @@ func TestSession_Close(t *testing.T) {
 	assert.True(t, mockTun.closed)
 	assert.True(t, mockConn1.done)
 	assert.True(t, mockConn2.done)
-	assert.True(t, session.tunnelClosed)
+	assert.True(t, session.tunnelClosed.Load())
 }
 func TestSession_ProxyTunnelMessageToApiserver(t *testing.T) {
 	tests := []struct {
@@ -306,7 +306,7 @@ func TestSession_AddAPIServerConnection(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			session.tunnelClosed = tt.tunnelClosed
+			session.tunnelClosed.Store(tt.tunnelClosed)
 			mockConn := newMockAPIServerConnection()
 
 			conn, err := session.AddAPIServerConnection(streamServer, mockConn)
@@ -486,7 +486,7 @@ func TestSession_Serve(t *testing.T) {
 				<-done
 			}
 
-			assert.Equal(t, tt.expectedClosed, session.tunnelClosed)
+			assert.Equal(t, tt.expectedClosed, session.tunnelClosed.Load())
 		})
 	}
 }

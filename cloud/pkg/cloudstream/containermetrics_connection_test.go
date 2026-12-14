@@ -82,19 +82,12 @@ func TestSetEdgePeerDone_Metrics(t *testing.T) {
 	metricsConn := &ContainerMetricsConnection{
 		MessageID:    1,
 		edgePeerStop: make(chan struct{}),
-		closeChan:    make(chan bool),
 	}
 
-	go func() {
-		metricsConn.SetEdgePeerDone()
-	}()
-
-	select {
-	case <-metricsConn.edgePeerStop:
-		assert.True(true)
-	case <-metricsConn.closeChan:
-		assert.Fail("Expected edgePeerStop to receive but got closeChan")
-	}
+	metricsConn.SetEdgePeerDone()
+	metricsConn.SetEdgePeerDone()
+	_, open := <-metricsConn.EdgePeerDone()
+	assert.False(open)
 }
 
 func TestEdgePeerDone_Metrics(t *testing.T) {

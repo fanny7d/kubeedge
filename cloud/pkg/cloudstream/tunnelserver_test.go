@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,55 +64,76 @@ func TestInstallDefaultHandler(t *testing.T) {
 	assert.True(t, foundHandler, "Default handler should be registered")
 }
 
+func testSession(node, ip string, tunnel stream.SafeWriteTunneler) *Session {
+	return &Session{
+		sessionID: node, internalIP: ip, tunnel: tunnel,
+		apiConnlock: &sync.RWMutex{}, apiServerConn: make(map[uint64]APIServerConnection),
+	}
+}
+
 func TestSessionManagement(t *testing.T) {
-	t.Run("AddAndGetSession", func(t *testing.T) {
-		ts := newTunnelServer(testTunnelPort)
-		session := &Session{
-			sessionID: "test-session",
-		}
+	ts, _ := setupTest(t)
+	check := func(key string, want *Session) {
+		t.Helper()
+		got, ok := ts.getSession(key)
+		assert.Equal(t, want != nil, ok, key)
+		assert.Same(t, want, got, key)
+	}
 
-		ts.addSession("test-key", session)
+	const ip1, ip2 = "192.0.2.1", "192.0.2.2"
+	first := testSession("node-a", ip1, newMockTunnel())
+	ts.register(first)
+	check("node-a", first)
+	check(ip1, first)
+	check("non-existent", nil)
 
-		retrievedSession, ok := ts.getSession("test-key")
-		assert.True(t, ok, "Session should be found")
-		assert.Equal(t, session, retrievedSession)
+	// 同名重连改 IP，旧连接的延迟清理不能误删新连接。
+	second := testSession("node-a", ip2, newMockTunnel())
+	ts.register(second)
+	assert.True(t, first.tunnelClosed.Load())
+	ts.unregister(first)
+	check(ip1, nil)
+	check(ip2, second)
+	check("node-a", second)
+	third := testSession("node-a", ip2, newMockTunnel())
+	ts.register(third)
+	ts.unregister(second)
+	check(ip2, third)
 
-		retrievedSession, ok = ts.getSession("non-existent-key")
-		assert.False(t, ok)
-		assert.Nil(t, retrievedSession)
-	})
+	// 两地设备可能同 IP。此时只能通过节点名区分，不能串读。
+	other := testSession("node-b", ip2, newMockTunnel())
+	ts.register(other)
+	check(ip2, nil)
+	check("node-a", third)
+	check("node-b", other)
+	other.Close()
+	check(ip2, third)
+	third.Close()
+	third.Close()
+	check(ip2, nil)
+	check("node-a", nil)
+	assert.Empty(t, ts.sessions)
+	assert.Empty(t, ts.byIP)
+}
 
-	t.Run("AddAndGetNodeIP", func(t *testing.T) {
-		ts := newTunnelServer(testTunnelPort)
-
-		ts.addNodeIP("test-node", "192.168.1.1")
-
-		ip, ok := ts.getNodeIP("test-node")
-		assert.True(t, ok)
-		assert.Equal(t, "192.168.1.1", ip)
-
-		ip, ok = ts.getNodeIP("non-existent-node")
-		assert.False(t, ok)
-		assert.Equal(t, "", ip)
-	})
-
-	t.Run("SessionConcurrency", func(t *testing.T) {
-		ts, _ := setupTest(t)
-
-		session1 := &Session{sessionID: "session1"}
-		session2 := &Session{sessionID: "session2"}
-
-		ts.addSession("key1", session1)
-		ts.addSession("key2", session2)
-
-		s1, ok1 := ts.getSession("key1")
-		s2, ok2 := ts.getSession("key2")
-
-		assert.True(t, ok1, "Session 1 should be found")
-		assert.True(t, ok2, "Session 2 should be found")
-		assert.Equal(t, session1, s1, "Retrieved session 1 should match")
-		assert.Equal(t, session2, s2, "Retrieved session 2 should match")
-	})
+func TestConcurrentSessionReplacement(t *testing.T) {
+	ts, _ := setupTest(t)
+	for i := 0; i < 100; i++ {
+		s := testSession("node", "192.0.2.1", newMockTunnel())
+		ts.register(s)
+		replacement := testSession("node", s.internalIP, newMockTunnel())
+		done := make(chan struct{})
+		go func() {
+			s.Close()
+			close(done)
+		}()
+		ts.register(replacement)
+		<-done
+		got, _ := ts.getSession("node")
+		assert.Same(t, replacement, got)
+		got, _ = ts.getSession(s.internalIP)
+		assert.Same(t, replacement, got)
+	}
 }
 
 func TestUpdateNodeKubeletEndpoint(t *testing.T) {

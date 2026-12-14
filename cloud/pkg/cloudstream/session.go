@@ -31,13 +31,15 @@ import (
 // And multiple kube-apiserver initiated requests to this edgecore
 type Session struct {
 	// sessionID indicates the unique id of session
-	sessionID string
+	sessionID  string
+	internalIP string
+	server     *TunnelServer
 
 	// tunnel indicates  a tunnel connection between edgecore and cloudcore
 	// default is websocket
 	tunnel stream.SafeWriteTunneler
 	// tunnelClosed indicates whether tunnel closed
-	tunnelClosed bool
+	tunnelClosed atomic.Bool
 
 	// apiServerConn indicates a connection request made by multiple apiserver to one edgecore
 	apiServerConn map[uint64]APIServerConnection
@@ -45,17 +47,34 @@ type Session struct {
 }
 
 func (s *Session) WriteMessageToTunnel(m *stream.Message) error {
-	return s.tunnel.WriteMessage(m)
+	if s.tunnelClosed.Load() {
+		return errTunnelClosed
+	}
+	err := s.tunnel.WriteMessage(m)
+	// WebSocket 写入失败后不能继续复用，立即撤销索引，唤醒同隧道的请求。
+	if err != nil && s.server != nil {
+		s.Close()
+	}
+	return err
 }
 
 func (s *Session) Close() {
-	s.apiConnlock.Lock()
-	defer s.apiConnlock.Unlock()
-	for _, c := range s.apiServerConn {
-		c.SetEdgePeerDone()
+	if s.tunnelClosed.Swap(true) {
+		return
+	}
+	if s.server != nil {
+		s.server.unregister(s)
 	}
 	s.tunnel.Close()
-	s.tunnelClosed = true
+
+	// 锁外通知，避免请求退出时反向等待 DeleteAPIServerConnection。
+	s.apiConnlock.Lock()
+	conns := s.apiServerConn
+	s.apiServerConn = nil
+	s.apiConnlock.Unlock()
+	for _, c := range conns {
+		c.SetEdgePeerDone()
+	}
 }
 
 // Serve read tunnel message ,and write to specific apiserver connection
@@ -120,8 +139,8 @@ func (s *Session) AddAPIServerConnection(ss *StreamServer, connection APIServerC
 	s.apiConnlock.Lock()
 	defer s.apiConnlock.Unlock()
 
-	if s.tunnelClosed {
-		return nil, fmt.Errorf("the tunnel connection of %v has closed", s.String())
+	if s.tunnelClosed.Load() {
+		return nil, fmt.Errorf("%s: %w", s.String(), errTunnelClosed)
 	}
 	connection.SetMessageID(id)
 	s.apiServerConn[id] = connection

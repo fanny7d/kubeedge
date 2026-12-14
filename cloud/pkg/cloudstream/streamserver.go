@@ -17,13 +17,14 @@ limitations under the License.
 package cloudstream
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
-	"reflect"
 	"strings"
 
 	"github.com/emicklei/go-restful"
@@ -32,8 +33,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudstream/config"
-	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
-	"github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/pkg/stream/flushwriter"
 )
 
@@ -43,6 +42,8 @@ type StreamServer struct {
 	nextMessageID uint64
 	container     *restful.Container
 	tunnel        *TunnelServer
+	peerTransport http.RoundTripper
+	streamPort    int
 }
 
 func newStreamServer(t *TunnelServer) *StreamServer {
@@ -113,125 +114,130 @@ func (s *StreamServer) installDebugHandler() {
 }
 
 func (s *StreamServer) getContainerLogs(r *restful.Request, w *restful.Response) {
-	var err error
-	defer func() {
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			klog.Errorf("Failed to get container logs, err: %v", err)
-		}
-	}()
-
-	sessionKey, err := s.getSessionKey(r.Request.URL.Path)
+	node, err := s.getSessionKey(r.Request)
 	if err != nil {
-		err = fmt.Errorf("can not get session key: %v", err)
+		klog.Errorf("Cannot locate pod for logs: %v", err)
+		http.Error(w, "cannot resolve pod node", http.StatusInternalServerError)
 		return
 	}
-
-	session, ok := s.tunnel.getSession(sessionKey)
-	if !ok {
-		err = fmt.Errorf("can not find %v session ", sessionKey)
-		return
-	}
-
-	w.Header().Set("Transfer-Encoding", "chunked")
-	w.WriteHeader(http.StatusOK)
-
-	if _, ok := w.ResponseWriter.(http.Flusher); !ok {
-		err = fmt.Errorf("unable to convert %v into http.Flusher, cannot show logs", reflect.TypeOf(w))
-		return
-	}
-	fw := flushwriter.Wrap(w.ResponseWriter)
-
-	logConnection, err := session.AddAPIServerConnection(s, &ContainerLogsConnection{
-		r:            r,
-		flush:        fw,
-		session:      session,
-		ctx:          r.Request.Context(),
-		edgePeerStop: make(chan struct{}),
-		closeChan:    make(chan bool),
-	})
-	if err != nil {
-		err = fmt.Errorf("add apiServer connection into %s error %v", session.String(), err)
-		return
-	}
-
-	defer func() {
-		if err != nil {
-			session.DeleteAPIServerConnection(logConnection)
-			klog.Infof("Delete %s from %s", logConnection.String(), session.String())
-		}
-	}()
-
-	if err = logConnection.Serve(); err != nil {
-		err = fmt.Errorf("apiconnection Serve %s in %s error %v",
-			logConnection.String(), session.String(), err)
-		return
-	}
+	s.serveRead(r, w, node, true)
 }
 
 func (s *StreamServer) getMetrics(r *restful.Request, w *restful.Response) {
-	var err error
-	defer func() {
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			klog.Errorf("Failed to get metrics, err: %v", err)
+	key, _, err := net.SplitHostPort(r.Request.Host)
+	if err != nil {
+		key = strings.Trim(r.Request.Host, "[]")
+	}
+	if uri := r.Request.Header.Get("X-Forwarded-Uri"); strings.HasPrefix(uri, "/api/v1/nodes/") {
+		parts := strings.Split(uri, "/")
+		if len(parts) > 6 && parts[4] != "" {
+			key = parts[4]
 		}
-	}()
+	}
+	s.serveRead(r, w, key, false)
+}
 
-	sessionKey := strings.Split(r.Request.Host, ":")[0]
-	if forwardedURI := r.Request.Header.Get("X-Forwarded-Uri"); forwardedURI != "" {
-		if t := strings.Split(forwardedURI, "/"); strings.HasPrefix(forwardedURI, "/api/v1/nodes/") && len(t) > 6 {
-			sessionKey = t[4]
-			if ip, ok := s.tunnel.getNodeIP(sessionKey); ok {
-				r.Request.Host = fmt.Sprintf("%s:%d", ip, constants.ServerPort)
+type readResponse struct {
+	writer  io.Writer
+	started bool
+	follow  http.Flusher
+}
+
+func (out *readResponse) Write(data []byte) (int, error) {
+	out.started = true
+	return out.writer.Write(data)
+}
+
+func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key string, logs bool) {
+	req := r.Request
+	forwarded := req.Header.Get(peerHeader) != ""
+	if forwarded {
+		// 在滚动升级期间区分已修复的副本，不把内部标记转发给 EdgeCore。
+		req.Header.Del(peerHeader)
+		w.Header().Set(peerHeader, "1")
+	}
+	out := &readResponse{writer: w.ResponseWriter}
+	if logs {
+		out.writer = flushwriter.Wrap(w.ResponseWriter)
+		if req.URL.Query().Get("follow") == "true" {
+			out.follow, _ = w.ResponseWriter.(http.Flusher)
+		}
+	}
+
+	// 普通读取只在首段数据或正常 EOF 时提交 200。注销连接后再检查 started，
+	// 与 Session.ProxyTunnelMessageToApiserver 的读锁同步，避免并发写响应。
+	session, ok := s.tunnel.getSession(key)
+	err := errTunnelClosed
+	if ok {
+		err = s.readLocal(session, r, out, logs)
+	}
+	if err == nil || out.started || req.Context().Err() != nil {
+		return
+	}
+
+	if !forwarded && s.forwardRead(w.ResponseWriter, req, key, logs, out) {
+		return
+	}
+	status := http.StatusServiceUnavailable
+	if !errors.Is(err, errTunnelClosed) {
+		status = http.StatusBadGateway
+	}
+	klog.V(2).Infof("CloudStream read unavailable for %s: %v", key, err)
+	http.Error(w, http.StatusText(status), status)
+}
+
+func (s *StreamServer) readLocal(session *Session, r *restful.Request, out *readResponse, logs bool) error {
+	var conn APIServerConnection
+	if logs {
+		var connected func()
+		if out.follow != nil {
+			// 静默容器没有首行可等。发送成功后再刷新响应头，与隧道写数据互斥。
+			connected = func() {
+				session.apiConnlock.Lock()
+				defer session.apiConnlock.Unlock()
+				if !session.tunnelClosed.Load() && !out.started {
+					out.started = true
+					out.follow.Flush()
+				}
 			}
 		}
-	}
-	session, ok := s.tunnel.getSession(sessionKey)
-	if !ok {
-		err = fmt.Errorf("can not find %v session ", sessionKey)
-		return
-	}
-
-	w.WriteHeader(http.StatusOK)
-
-	metricsConnection, err := session.AddAPIServerConnection(s, &ContainerMetricsConnection{
-		r:            r,
-		writer:       w.ResponseWriter,
-		session:      session,
-		ctx:          r.Request.Context(),
-		edgePeerStop: make(chan struct{}),
-		closeChan:    make(chan bool),
-	})
-	if err != nil {
-		err = fmt.Errorf("add apiServer connection into %s error %v", session.String(), err)
-		return
-	}
-
-	defer func() {
-		if err != nil {
-			session.DeleteAPIServerConnection(metricsConnection)
-			klog.Infof("Delete %s from %s", metricsConnection.String(), session.String())
+		conn = &ContainerLogsConnection{
+			onConnected:  connected,
+			r:            r,
+			flush:        out,
+			session:      session,
+			ctx:          r.Request.Context(),
+			edgePeerStop: make(chan struct{}),
 		}
-	}()
-
-	if err = metricsConnection.Serve(); err != nil {
-		err = fmt.Errorf("apiconnection Serve %s in %s error %v",
-			metricsConnection.String(), session.String(), err)
-		return
+	} else {
+		conn = &ContainerMetricsConnection{
+			r:            r,
+			writer:       out,
+			session:      session,
+			ctx:          r.Request.Context(),
+			edgePeerStop: make(chan struct{}),
+		}
 	}
+	if _, err := session.AddAPIServerConnection(s, conn); err != nil {
+		return err
+	}
+	defer session.DeleteAPIServerConnection(conn)
+	return conn.Serve()
 }
 
 func (s *StreamServer) getExec(request *restful.Request, response *restful.Response) {
 	var err error
+	var hijacked bool
 	defer func() {
 		if err != nil {
-			response.WriteHeader(http.StatusInternalServerError)
+			if !hijacked {
+				response.WriteHeader(http.StatusInternalServerError)
+			}
 			klog.Errorf("Failed to get exec, err: %v", err)
 		}
 	}()
 
-	sessionKey, err := s.getSessionKey(request.Request.URL.Path)
+	sessionKey, err := s.getSessionKey(request.Request)
 	if err != nil {
 		err = fmt.Errorf("can not get session key: %v", err)
 		return
@@ -262,6 +268,7 @@ func (s *StreamServer) getExec(request *restful.Request, response *restful.Respo
 		err = fmt.Errorf("error hijacking connection: %v", err)
 		return
 	}
+	hijacked = true
 	defer requestHijackedConn.Close()
 
 	execConnection, err := session.AddAPIServerConnection(s, &ContainerExecConnection{
@@ -278,12 +285,7 @@ func (s *StreamServer) getExec(request *restful.Request, response *restful.Respo
 		return
 	}
 
-	defer func() {
-		if err != nil {
-			session.DeleteAPIServerConnection(execConnection)
-			klog.Infof("Delete %s from %s", execConnection.String(), session.String())
-		}
-	}()
+	defer session.DeleteAPIServerConnection(execConnection)
 
 	if err = execConnection.Serve(); err != nil {
 		err = fmt.Errorf("apiconnection Serve %s in %s error %v",
@@ -294,14 +296,17 @@ func (s *StreamServer) getExec(request *restful.Request, response *restful.Respo
 
 func (s *StreamServer) getAttach(request *restful.Request, response *restful.Response) {
 	var err error
+	var hijacked bool
 	defer func() {
 		if err != nil {
-			response.WriteHeader(http.StatusInternalServerError)
+			if !hijacked {
+				response.WriteHeader(http.StatusInternalServerError)
+			}
 			klog.Errorf("Failed to get attach, err: %v", err)
 		}
 	}()
 
-	sessionKey, err := s.getSessionKey(request.Request.URL.Path)
+	sessionKey, err := s.getSessionKey(request.Request)
 	if err != nil {
 		err = fmt.Errorf("can not get session key: %v", err)
 		return
@@ -332,6 +337,7 @@ func (s *StreamServer) getAttach(request *restful.Request, response *restful.Res
 		err = fmt.Errorf("error hijacking connection: %v", err)
 		return
 	}
+	hijacked = true
 	defer requestHijackedConn.Close()
 
 	attachConnection, err := session.AddAPIServerConnection(s, &ContainerAttachConnection{
@@ -348,12 +354,7 @@ func (s *StreamServer) getAttach(request *restful.Request, response *restful.Res
 		return
 	}
 
-	defer func() {
-		if err != nil {
-			session.DeleteAPIServerConnection(attachConnection)
-			klog.Infof("Delete %s from %s", attachConnection.String(), session.String())
-		}
-	}()
+	defer session.DeleteAPIServerConnection(attachConnection)
 
 	if err = attachConnection.Serve(); err != nil {
 		err = fmt.Errorf("apiconnection Serve %s in %s error %v",
@@ -362,7 +363,8 @@ func (s *StreamServer) getAttach(request *restful.Request, response *restful.Res
 	}
 }
 
-func (s *StreamServer) getSessionKey(urlPath string) (string, error) {
+func (s *StreamServer) getSessionKey(req *http.Request) (string, error) {
+	urlPath := req.URL.Path
 	// extract pod namespace and pod name from request
 	meta := strings.Split(urlPath, "/")
 	if len(meta) < 4 {
@@ -371,12 +373,12 @@ func (s *StreamServer) getSessionKey(urlPath string) (string, error) {
 	namespaceName := meta[2]
 	podName := meta[3]
 
-	kubeClient := client.GetKubeClient()
+	kubeClient := s.tunnel.kubeClient
 	if kubeClient == nil {
 		return "", fmt.Errorf("can not get kube client")
 	}
 
-	pod, err := kubeClient.CoreV1().Pods(namespaceName).Get(context.Background(), podName, v1.GetOptions{})
+	pod, err := kubeClient.Pods(namespaceName).Get(req.Context(), podName, v1.GetOptions{})
 	if err != nil {
 		return "", fmt.Errorf("get pod %s/%s failed: %v", namespaceName, podName, err)
 	}
@@ -393,6 +395,8 @@ func (s *StreamServer) Start() {
 		return
 	}
 	pool.AppendCertsFromPEM(data)
+	s.streamPort = int(config.Config.StreamPort)
+	s.peerTransport = newPeerTransport(pool)
 
 	streamServer := &http.Server{
 		Addr:    fmt.Sprintf(":%d", config.Config.StreamPort),
