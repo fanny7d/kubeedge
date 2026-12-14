@@ -29,120 +29,112 @@ import (
 	"github.com/kubeedge/kubeedge/pkg/stream"
 )
 
-// TunnelSession
+type localConnection struct {
+	inbox chan *stream.Message
+	stop  chan struct{}
+}
+
 type TunnelSession struct {
-	Tunnel        stream.SafeWriteTunneler
-	closeLock     sync.Mutex
-	closed        bool // tunnel whether closed
-	localCons     map[uint64]stream.EdgedConnection
-	localConsLock sync.RWMutex
+	Tunnel    stream.SafeWriteTunneler
+	mu        sync.Mutex
+	closed    bool
+	localCons map[uint64]*localConnection
 }
 
 func NewTunnelSession(c *websocket.Conn) *TunnelSession {
-	return &TunnelSession{
-		closeLock:     sync.Mutex{},
-		localConsLock: sync.RWMutex{},
-		Tunnel:        stream.NewDefaultTunnel(c),
-		localCons:     make(map[uint64]stream.EdgedConnection, 128),
-	}
+	// 半开连接没有读错误，依靠 Pong 续期来触发重连。
+	renew := func(string) error { return c.SetReadDeadline(time.Now().Add(45 * time.Second)) }
+	_ = renew("")
+	c.SetPongHandler(renew)
+	return &TunnelSession{Tunnel: stream.NewDefaultTunnel(c), localCons: make(map[uint64]*localConnection)}
 }
 
-func (s *TunnelSession) serveLogsConnection(m *stream.Message) error {
-	logCon := &stream.EdgedLogsConnection{
-		ReadChan: make(chan *stream.Message, 128),
-		Stop:     make(chan struct{}, 2),
-	}
-	if err := json.Unmarshal(m.Data, logCon); err != nil {
-		klog.Errorf("unmarshal connector data error %v", err)
-		return err
-	}
-
-	s.AddLocalConnection(m.ConnectID, logCon)
-	return logCon.Serve(s.Tunnel)
-}
-
-func (s *TunnelSession) serveContainerExecConnection(m *stream.Message) error {
-	execCon := &stream.EdgedExecConnection{
-		ReadChan: make(chan *stream.Message, 128),
-		Stop:     make(chan struct{}, 2),
-	}
-	if err := json.Unmarshal(m.Data, execCon); err != nil {
-		klog.Errorf("unmarshal connector data error %v", err)
-		return err
-	}
-
-	s.AddLocalConnection(m.ConnectID, execCon)
-	klog.V(6).Infof("Get Exec Connection info: %+v", *execCon)
-	return execCon.Serve(s.Tunnel)
-}
-
-func (s *TunnelSession) serveContainerAttachConnection(m *stream.Message) error {
-	attachCon := &stream.EdgedAttachConnection{
-		ReadChan: make(chan *stream.Message, 128),
-		Stop:     make(chan struct{}, 2),
-	}
-	if err := json.Unmarshal(m.Data, attachCon); err != nil {
-		klog.Errorf("unmarshal connector data error %v", err)
-		return err
-	}
-
-	s.AddLocalConnection(m.ConnectID, attachCon)
-	klog.V(6).Infof("Get Attach Connection info: %+v", *attachCon)
-	return attachCon.Serve(s.Tunnel)
-}
-
-func (s *TunnelSession) serveMetricsConnection(m *stream.Message) error {
-	metricsCon := &stream.EdgedMetricsConnection{
-		ReadChan: make(chan *stream.Message, 128),
-		Stop:     make(chan struct{}, 2),
-	}
-	if err := json.Unmarshal(m.Data, metricsCon); err != nil {
-		klog.Errorf("unmarshal connector data error %v", err)
-		return err
-	}
-
-	s.AddLocalConnection(m.ConnectID, metricsCon)
-	return metricsCon.Serve(s.Tunnel)
-}
-
-func (s *TunnelSession) ServeConnection(m *stream.Message) {
+// 先注册再异步请求 Edged，避免紧随创建帧的取消或输入被丢弃。
+func (s *TunnelSession) startConnection(m *stream.Message) error {
+	c := &localConnection{inbox: make(chan *stream.Message, 128), stop: make(chan struct{}, 2)}
+	var con stream.EdgedConnection
 	switch m.MessageType {
 	case stream.MessageTypeLogsConnect:
-		if err := s.serveLogsConnection(m); err != nil {
-			klog.Errorf("Serve Logs connection error %s", m.String())
-		}
-	case stream.MessageTypeExecConnect:
-		if err := s.serveContainerExecConnection(m); err != nil {
-			klog.Errorf("Serve Container Exec connection error %s", m.String())
-		}
+		con = &stream.EdgedLogsConnection{ReadChan: c.inbox, Stop: c.stop}
 	case stream.MessageTypeMetricConnect:
-		if err := s.serveMetricsConnection(m); err != nil {
-			klog.Errorf("Serve Metrics connection error %s", m.String())
-		}
+		con = &stream.EdgedMetricsConnection{ReadChan: c.inbox, Stop: c.stop}
+	case stream.MessageTypeExecConnect:
+		con = &stream.EdgedExecConnection{ReadChan: c.inbox, Stop: c.stop}
 	case stream.MessageTypeAttachConnect:
-		if err := s.serveContainerAttachConnection(m); err != nil {
-			klog.Errorf("Serve Attach connection error %s", m.String())
-		}
+		con = &stream.EdgedAttachConnection{ReadChan: c.inbox, Stop: c.stop}
 	default:
-		panic(fmt.Sprintf("Wrong message type %v", m.MessageType))
+		return fmt.Errorf("unknown connection type %v", m.MessageType)
 	}
-
-	s.DeleteLocalConnection(m.ConnectID)
-	klog.V(6).Infof("Delete local connection MessageID %v Type %s", m.ConnectID, m.MessageType.String())
+	if err := json.Unmarshal(m.Data, con); err != nil {
+		return err
+	}
+	if con.GetMessageID() != m.ConnectID {
+		return fmt.Errorf("connection ID mismatch for %d", m.ConnectID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.localCons[m.ConnectID] != nil {
+		return fmt.Errorf("cannot register connection %d", m.ConnectID)
+	}
+	s.localCons[m.ConnectID] = c
+	go func() {
+		defer s.DeleteLocalConnection(m.ConnectID)
+		if err := con.Serve(s.Tunnel); err != nil {
+			klog.Errorf("Serve %s: %v", m, err)
+		}
+	}()
+	return nil
 }
 
 func (s *TunnelSession) Close() {
-	s.closeLock.Lock()
-	defer s.closeLock.Unlock()
-	if !s.closed {
-		s.Tunnel.Close()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
 	}
 	s.closed = true
+	for id := range s.localCons {
+		s.removeLocked(id)
+	}
+	s.mu.Unlock()
+	s.Tunnel.Close()
 }
 
 func (s *TunnelSession) WriteToLocalConnection(m *stream.Message) {
-	if con, ok := s.GetLocalConnection(m.ConnectID); ok {
-		con.CacheTunnelMessage(m)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.localCons[m.ConnectID]
+	if c == nil {
+		return
+	}
+	if m.MessageType == stream.MessageTypeRemoveConnect {
+		s.removeLocked(m.ConnectID)
+		return
+	}
+	// 发送与关闭共用锁，单个堵塞的 exec 连接不能拖住整条隧道。
+	select {
+	case c.inbox <- m:
+	default:
+		klog.Warningf("closing stalled connection %d", m.ConnectID)
+		s.removeLocked(m.ConnectID)
+	}
+}
+
+func (s *TunnelSession) DeleteLocalConnection(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeLocked(id)
+}
+
+func (s *TunnelSession) removeLocked(id uint64) {
+	if c := s.localCons[id]; c != nil {
+		delete(s.localCons, id)
+		close(c.inbox)
+		// HTTP 请求监听 inbox 关闭，exec/attach 等待 stop 并关闭本地连接。
+		select {
+		case c.stop <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -158,6 +150,7 @@ func (s *TunnelSession) startPing(ctx context.Context) {
 			err := s.Tunnel.WriteControl(websocket.PingMessage, []byte("ping you"), time.Now().Add(time.Second))
 			if err != nil {
 				klog.Errorf("write ping message error %v", err)
+				s.Close()
 				return
 			}
 		}
@@ -191,34 +184,13 @@ func (s *TunnelSession) Serve() error {
 			return fmt.Errorf("close tunnel stream connection, error:%s", string(mess.Data))
 		}
 
-		if (mess.MessageType < stream.MessageTypeData) || (mess.MessageType >= stream.MessageTypeAttachConnect) {
-			go s.ServeConnection(mess)
+		switch mess.MessageType {
+		case stream.MessageTypeData, stream.MessageTypeRemoveConnect:
+			s.WriteToLocalConnection(mess)
+		default:
+			if err := s.startConnection(mess); err != nil {
+				return err
+			}
 		}
-		s.WriteToLocalConnection(mess)
 	}
-}
-
-func (s *TunnelSession) AddLocalConnection(id uint64, con stream.EdgedConnection) {
-	s.localConsLock.Lock()
-	defer s.localConsLock.Unlock()
-	s.localCons[id] = con
-}
-
-func (s *TunnelSession) GetLocalConnection(id uint64) (stream.EdgedConnection, bool) {
-	s.localConsLock.RLock()
-	defer s.localConsLock.RUnlock()
-	con, ok := s.localCons[id]
-	return con, ok
-}
-
-func (s *TunnelSession) DeleteLocalConnection(id uint64) {
-	s.localConsLock.Lock()
-	defer s.localConsLock.Unlock()
-	con, ok := s.localCons[id]
-	if !ok {
-		return
-	}
-	con.CleanChannel()
-	con.CloseReadChannel()
-	delete(s.localCons, id)
 }

@@ -18,38 +18,18 @@ package stream
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
-	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-type MockResponseBody struct {
-	Reader io.Reader
-	Closed bool
-}
-
-func NewMockResponseBody(content string) *MockResponseBody {
-	return &MockResponseBody{
-		Reader: strings.NewReader(content),
-	}
-}
-
-func (m *MockResponseBody) Read(p []byte) (n int, err error) {
-	return m.Reader.Read(p)
-}
-
-func (m *MockResponseBody) Close() error {
-	m.Closed = true
-	return nil
-}
 
 type MockStreamTunneler struct {
 	Messages    []*Message
@@ -68,7 +48,7 @@ func (m *MockStreamTunneler) WriteMessage(msg *Message) error {
 	if m.WriteErr != nil {
 		return m.WriteErr
 	}
-	m.Messages = append(m.Messages, msg)
+	m.Messages = append(m.Messages, NewMessage(msg.ConnectID, msg.MessageType, append([]byte(nil), msg.Data...)))
 	return nil
 }
 
@@ -174,125 +154,92 @@ func TestMetricsConnection_CleanChannel(t *testing.T) {
 	assert.Equal(0, len(metricsConn.Stop))
 }
 
-func TestMetricsConnection_receiveFromCloudStream(t *testing.T) {
-	assert := assert.New(t)
-
-	stop := make(chan struct{}, 1)
-
-	metricsConn := &EdgedMetricsConnection{
-		MessID:   uint64(100),
-		ReadChan: make(chan *Message, 3),
-	}
-
-	removeConnMsg := NewMessage(metricsConn.MessID, MessageTypeRemoveConnect, nil)
-
-	metricsConn.ReadChan <- removeConnMsg
-
-	close(metricsConn.ReadChan)
-
-	metricsConn.receiveFromCloudStream(stop)
-
-	assert.Equal(1, len(stop))
-}
-
-func TestMetricsConnection_write2CloudStream(t *testing.T) {
-	assert := assert.New(t)
-
-	mockTunneler := &MockStreamTunneler{}
-	stop := make(chan struct{}, 1)
-
-	responseBody := NewMockResponseBody("line1\nline2\nline3")
-	mockResponse := &http.Response{
-		Body: responseBody,
-	}
-
-	metricsConn := &EdgedMetricsConnection{
-		MessID: uint64(100),
-	}
-
-	go metricsConn.write2CloudStream(mockTunneler, mockResponse, stop)
-
-	time.Sleep(100 * time.Millisecond)
-
-	assert.Equal(3, len(mockTunneler.Messages))
-	assert.Equal(MessageTypeData, mockTunneler.Messages[0].MessageType)
-	assert.Contains(string(mockTunneler.Messages[0].Data), "line1")
-
-	assert.Equal(1, len(stop))
-}
-
-func TestMetricsConnection_write2CloudStream_WriteError(t *testing.T) {
-	assert := assert.New(t)
-
-	mockTunneler := &MockStreamTunneler{
-		WriteErr: errors.New("tunnel write error"),
-	}
-	stop := make(chan struct{}, 1)
-
-	responseBody := NewMockResponseBody("test data for tunnel")
-	mockResponse := &http.Response{
-		Body: responseBody,
-	}
-
-	metricsConn := &EdgedMetricsConnection{
-		MessID: uint64(100),
-	}
-
-	go metricsConn.write2CloudStream(mockTunneler, mockResponse, stop)
-
-	time.Sleep(100 * time.Millisecond)
-
-	assert.Equal(1, len(stop))
-}
-
-func TestMetricsConnection_Serve(t *testing.T) {
-	assert := assert.New(t)
-
-	metricsConn := &EdgedMetricsConnection{
-		MessID:   uint64(100),
-		ReadChan: make(chan *Message, 10),
-		Stop:     make(chan struct{}, 1),
-		URL:      url.URL{Scheme: "https", Host: "example.com", Path: "/metrics"},
-		Header:   http.Header{},
-	}
-
-	mockTunneler := &MockStreamTunneler{}
-
-	responseBody := NewMockResponseBody("test metric data")
-	mockResponse := &http.Response{
-		StatusCode: 200,
-		Body:       responseBody,
-	}
-
-	patchNewRequest := gomonkey.ApplyFunc(http.NewRequest,
-		func(method, url string, body io.Reader) (*http.Request, error) {
-			return &http.Request{
-				Header: http.Header{},
-			}, nil
+func TestHTTPStream(t *testing.T) {
+	long := strings.Repeat("a", 70*1024) + "\nlast"
+	for _, tc := range []struct {
+		name   string
+		code   int
+		body   string
+		report bool
+	}{
+		{"empty", 503, "", true}, {"error", 404, "missing", true}, {"long", 200, long, true}, {"legacy", 200, "legacy", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "identity", r.Header.Get("Accept-Encoding"))
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			u, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			for _, conn := range []EdgedConnection{
+				&EdgedMetricsConnection{MessID: 1, URL: *u, ReportStatus: tc.report},
+				&EdgedLogsConnection{MessID: 1, URL: *u, ReportStatus: tc.report},
+			} {
+				tunnel := &MockStreamTunneler{}
+				require.NoError(t, conn.Serve(tunnel))
+				msgs := tunnel.Messages
+				require.NotEmpty(t, msgs)
+				require.Equal(t, MessageTypeRemoveConnect, msgs[len(msgs)-1].MessageType)
+				msgs = msgs[:len(msgs)-1]
+				if tc.report {
+					require.Equal(t, MessageTypeHTTPStatus, msgs[0].MessageType)
+					require.Equal(t, strconv.Itoa(tc.code), string(msgs[0].Data))
+					msgs = msgs[1:]
+				}
+				var body strings.Builder
+				for _, m := range msgs {
+					require.Equal(t, MessageTypeData, m.MessageType)
+					body.Write(m.Data)
+				}
+				require.Equal(t, tc.body, body.String())
+				if tc.report {
+					broken := &MockStreamTunneler{WriteErr: io.ErrClosedPipe}
+					require.ErrorIs(t, conn.Serve(broken), io.ErrClosedPipe)
+				}
+			}
 		})
-	defer patchNewRequest.Reset()
+	}
+}
 
-	patchDo := gomonkey.ApplyMethod(reflect.TypeOf(&http.Client{}), "Do",
-		func(_ *http.Client, _ *http.Request) (*http.Response, error) {
-			return mockResponse, nil
-		})
-	defer patchDo.Reset()
+func TestHTTPStreamDialError(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	tunnel := &MockStreamTunneler{}
+	require.Error(t, serveHTTP(tunnel, 1, server.URL, nil, true, nil))
+	require.Len(t, tunnel.Messages, 2)
+	require.Equal(t, MessageTypeHTTPStatus, tunnel.Messages[0].MessageType)
+	require.Equal(t, "502", string(tunnel.Messages[0].Data))
+	require.Equal(t, MessageTypeRemoveConnect, tunnel.Messages[1].MessageType)
+}
 
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		metricsConn.Stop <- struct{}{}
-	}()
-
-	err := metricsConn.Serve(mockTunneler)
-
-	assert.NoError(err)
-
-	found := false
-	for _, msg := range mockTunneler.Messages {
-		if msg.MessageType == MessageTypeRemoveConnect {
-			found = true
-			break
+func TestHTTPStreamCancel(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		ready, done := make(chan struct{}), make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if flush {
+				w.(http.Flusher).Flush()
+			}
+			close(ready)
+			<-r.Context().Done()
+			close(done)
+		}))
+		defer server.Close()
+		inbox := make(chan *Message, 1)
+		result := make(chan error, 1)
+		go func() { result <- serveHTTP(&MockStreamTunneler{}, 1, server.URL, nil, true, inbox) }()
+		<-ready
+		if flush {
+			close(inbox)
+		} else {
+			inbox <- NewMessage(1, MessageTypeRemoveConnect, nil)
 		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("local request not canceled")
+		}
+		require.NoError(t, <-result)
 	}
-	assert.True(found, "Expected a RemoveConnect message to be sent")
 }

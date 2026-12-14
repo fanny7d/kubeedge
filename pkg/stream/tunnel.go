@@ -36,11 +36,9 @@ type DefaultTunnel struct {
 	con  *websocket.Conn
 }
 
-func (t *DefaultTunnel) WriteControl(messageType int, data []byte, deadline time.Time) (e error) {
-	t.lock.Lock()
-	e = t.con.WriteControl(messageType, data, deadline)
-	t.lock.Unlock()
-	return
+func (t *DefaultTunnel) WriteControl(messageType int, data []byte, deadline time.Time) error {
+	// Gorilla 支持并发控制帧，Ping 不能排队等待阻塞的数据写入。
+	return t.con.WriteControl(messageType, data, deadline)
 }
 
 func (t *DefaultTunnel) Close() error {
@@ -51,11 +49,13 @@ func (t *DefaultTunnel) NextReader() (messageType int, r io.Reader, err error) {
 	return t.con.NextReader()
 }
 
-func (t *DefaultTunnel) WriteMessage(m *Message) (e error) {
+func (t *DefaultTunnel) WriteMessage(m *Message) error {
 	t.lock.Lock()
-	e = t.con.WriteMessage(websocket.TextMessage, m.Bytes())
-	t.lock.Unlock()
-	return
+	defer t.lock.Unlock()
+	if err := t.con.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	return t.con.WriteMessage(websocket.TextMessage, m.Bytes())
 }
 
 func NewDefaultTunnel(con *websocket.Conn) *DefaultTunnel {

@@ -17,6 +17,7 @@ limitations under the License.
 package cloudstream
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/common/constants"
+	"github.com/kubeedge/kubeedge/edge/pkg/edgestream"
 	"github.com/kubeedge/kubeedge/pkg/stream"
 )
 
@@ -338,4 +340,138 @@ func TestInvalidPeerRecords(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, s.peerAddress(ctx, testNodeName))
 	}
+}
+
+// 使用真实的云边 WebSocket，测试时只将 Edged 地址改为本地随机端口。
+type testEdgedTunnel struct {
+	stream.SafeWriteTunneler
+	host string
+}
+
+func (t testEdgedTunnel) NextReader() (int, io.Reader, error) {
+	kind, r, err := t.SafeWriteTunneler.NextReader()
+	if err != nil {
+		return kind, r, err
+	}
+	m, err := stream.ReadMessageFromTunnel(r)
+	if err != nil {
+		return kind, nil, err
+	}
+	if m.MessageType == stream.MessageTypeLogsConnect || m.MessageType == stream.MessageTypeMetricConnect {
+		m.Data = bytes.Replace(m.Data, []byte("127.0.0.1:10350"), []byte(t.host), 1)
+	}
+	return kind, bytes.NewReader(m.Bytes()), nil
+}
+
+func TestHTTPStatusAcrossTunnel(t *testing.T) {
+	canceled := make(chan struct{})
+	long := strings.Repeat("a", 70*1024)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("test") {
+		case "missing":
+			http.Error(w, "missing", 404)
+		case "truncated":
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(200)
+		case "empty":
+			w.WriteHeader(503)
+		case "long":
+			_, _ = io.WriteString(w, long)
+		case "quiet":
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(canceled)
+		}
+	}))
+	defer backend.Close()
+	s := testReplica(testTunnelPort + 1)
+	s.tunnel.installDefaultHandler()
+	tunnelServer := httptest.NewServer(s.tunnel.container)
+	defer tunnelServer.Close()
+	h := http.Header{}
+	h.Set(stream.SessionKeyHostNameOverride, testNodeName)
+	h.Set(stream.SessionKeyHTTPStatus, "1")
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(tunnelServer.URL, "http")+"/v1/kubeedge/connect", h)
+	require.NoError(t, err)
+	edge := edgestream.NewTunnelSession(c)
+	edge.Tunnel = testEdgedTunnel{edge.Tunnel, backend.Listener.Addr().String()}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = edge.Serve() }()
+	defer func() { edge.Close(); <-done }()
+	require.Eventually(t, func() bool { _, ok := s.tunnel.getSession(testNodeName); return ok }, time.Second, time.Millisecond)
+	peer := testReplica(testTunnelPort)
+	owner := httptest.NewServer(s.container)
+	defer owner.Close()
+	peer.peerTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		r.URL.Scheme = "http"
+		r.URL.Host = owner.Listener.Addr().String()
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	for _, source := range []*StreamServer{s, peer} {
+		for _, tc := range []struct {
+			path string
+			code int
+			body string
+		}{
+			{logPath + "&test=missing&follow=true", 404, "missing\n"},
+			{metricsPath + "&test=empty", 503, ""},
+			{metricsPath + "&test=truncated", 502, ""},
+			{metricsPath + "&test=long", 200, long},
+			{logPath, 200, ""},
+		} {
+			w := httptest.NewRecorder()
+			source.container.ServeHTTP(w, readRequest(tc.path))
+			require.Equal(t, tc.code, w.Code)
+			require.Equal(t, tc.body, w.Body.String())
+		}
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(owner.URL + logPath + "&test=quiet&follow=true")
+	require.NoError(t, err)
+	require.Equal(t, 200, resp.StatusCode)
+	resp.Body.Close()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("follow not canceled")
+	}
+	backend.Close()
+	w := httptest.NewRecorder()
+	peer.container.ServeHTTP(w, readRequest(logPath))
+	require.Equal(t, 502, w.Code)
+}
+
+func TestHTTPStatusRequired(t *testing.T) {
+	for _, data := range []string{"", "101", "invalid", "600"} {
+		s := testReplica(testTunnelPort)
+		tun := &callbackTunnel{}
+		session := testSession(testNodeName, "192.0.2.40", tun)
+		session.httpStatus = true
+		s.tunnel.register(session)
+		tun.write = func(m *stream.Message) error {
+			if data != "" {
+				require.Error(t, session.ProxyTunnelMessageToApiserver(stream.NewMessage(m.ConnectID, stream.MessageTypeHTTPStatus, []byte(data))))
+			}
+			require.Error(t, session.ProxyTunnelMessageToApiserver(stream.NewMessage(m.ConnectID, stream.MessageTypeData, []byte("invalid"))))
+			return session.ProxyTunnelMessageToApiserver(stream.NewMessage(m.ConnectID, stream.MessageTypeRemoveConnect, nil))
+		}
+		w := httptest.NewRecorder()
+		s.container.ServeHTTP(w, readRequest(logPath+"&follow=true"))
+		require.Equal(t, 502, w.Code)
+	}
+}
+
+func TestTunnelLostAfterOKBeforeBody(t *testing.T) {
+	s := testReplica(testTunnelPort)
+	tun := &callbackTunnel{}
+	session := testSession(testNodeName, "192.0.2.40", tun)
+	session.httpStatus = true
+	s.tunnel.register(session)
+	tun.write = func(m *stream.Message) error {
+		require.NoError(t, session.ProxyTunnelMessageToApiserver(stream.NewMessage(m.ConnectID, stream.MessageTypeHTTPStatus, []byte("200"))))
+		session.Close()
+		return nil
+	}
+	w := httptest.NewRecorder()
+	s.container.ServeHTTP(w, readRequest(logPath))
+	require.Equal(t, 503, w.Code)
 }

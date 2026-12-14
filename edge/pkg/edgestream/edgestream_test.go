@@ -17,8 +17,12 @@ limitations under the License.
 package edgestream
 
 import (
+	"io"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/kubeedge/kubeedge/pkg/stream"
 )
 
 func TestEdgeStreamReconnectBackoff(t *testing.T) {
@@ -88,4 +92,51 @@ func TestWaitForEdgeStreamReconnect(t *testing.T) {
 			t.Fatal("retry delay unexpectedly stopped")
 		}
 	})
+}
+
+func TestLocalConnectionConcurrentShutdown(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		c := &localConnection{inbox: make(chan *stream.Message, 1), stop: make(chan struct{}, 2)}
+		s := &TunnelSession{localCons: map[uint64]*localConnection{1: c}}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); s.WriteToLocalConnection(stream.NewMessage(1, stream.MessageTypeData, nil)) }()
+		go func() { defer wg.Done(); s.DeleteLocalConnection(1) }()
+		go func() {
+			defer wg.Done()
+			s.WriteToLocalConnection(stream.NewMessage(1, stream.MessageTypeRemoveConnect, nil))
+		}()
+		wg.Wait()
+		if len(s.localCons) != 0 || len(c.stop) != 1 {
+			t.Fatal("connection not removed exactly once")
+		}
+	}
+}
+
+type pingFailureTunnel struct {
+	stream.SafeWriteTunneler
+	closed chan struct{}
+}
+
+func (p *pingFailureTunnel) WriteControl(int, []byte, time.Time) error { return io.ErrClosedPipe }
+func (p *pingFailureTunnel) Close() error                              { close(p.closed); return nil }
+func (p *pingFailureTunnel) NextReader() (int, io.Reader, error)       { <-p.closed; return 0, nil, io.EOF }
+
+func TestPingFailureInterruptsReader(t *testing.T) {
+	tunnel := &pingFailureTunnel{closed: make(chan struct{})}
+	c := &localConnection{inbox: make(chan *stream.Message), stop: make(chan struct{}, 2)}
+	s := &TunnelSession{Tunnel: tunnel, localCons: map[uint64]*localConnection{1: c}}
+	done := make(chan error, 1)
+	go func() { done <- s.Serve() }()
+	select {
+	case err := <-done:
+		if err != io.EOF {
+			t.Fatal(err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("reader stuck after ping failed")
+	}
+	if _, ok := <-c.inbox; ok {
+		t.Fatal("inbox still open")
+	}
 }

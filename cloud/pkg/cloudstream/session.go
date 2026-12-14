@@ -33,6 +33,7 @@ type Session struct {
 	// sessionID indicates the unique id of session
 	sessionID  string
 	internalIP string
+	httpStatus bool
 	server     *TunnelServer
 
 	// tunnel indicates  a tunnel connection between edgecore and cloudcore
@@ -116,6 +117,19 @@ func (s *Session) ProxyTunnelMessageToApiserver(message *stream.Message) error {
 	case stream.MessageTypeRemoveConnect:
 		klog.V(6).Infof("delete connection %v from %v", message.ConnectID, s.String())
 		kubeCon.SetEdgePeerDone()
+	case stream.MessageTypeHTTPStatus:
+		// 仅允许已协商的日志、指标连接写回一次最终 HTTP 状态。
+		var out *readResponse
+		switch c := kubeCon.(type) {
+		case *ContainerLogsConnection:
+			out, _ = c.flush.(*readResponse)
+		case *ContainerMetricsConnection:
+			out, _ = c.writer.(*readResponse)
+		}
+		if !s.httpStatus || out == nil {
+			return fmt.Errorf("unexpected status for %s", kubeCon)
+		}
+		return out.writeStatus(message.Data)
 	case stream.MessageTypeData:
 		for i := 0; i < len(message.Data); {
 			n, err := kubeCon.WriteToAPIServer(message.Data[i:])

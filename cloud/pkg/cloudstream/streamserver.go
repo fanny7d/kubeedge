@@ -17,6 +17,7 @@ limitations under the License.
 package cloudstream
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -25,9 +26,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/emicklei/go-restful"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/klog/v2"
@@ -116,6 +120,10 @@ func (s *StreamServer) installDebugHandler() {
 func (s *StreamServer) getContainerLogs(r *restful.Request, w *restful.Response) {
 	node, err := s.getSessionKey(r.Request)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			http.Error(w, "pod not found", http.StatusNotFound)
+			return
+		}
 		klog.Errorf("Cannot locate pod for logs: %v", err)
 		http.Error(w, "cannot resolve pod node", http.StatusInternalServerError)
 		return
@@ -138,13 +146,50 @@ func (s *StreamServer) getMetrics(r *restful.Request, w *restful.Response) {
 }
 
 type readResponse struct {
-	writer  io.Writer
-	started bool
-	follow  http.Flusher
+	response      http.ResponseWriter
+	requireStatus bool
+	pendingOK     bool
+	firstReply    *time.Timer
+	writer        io.Writer
+	started       bool
+	follow        http.Flusher
+}
+
+func (out *readResponse) start(code int) {
+	if out.firstReply != nil {
+		out.firstReply.Stop()
+	}
+	out.started = true
+	out.response.WriteHeader(code)
+	if out.follow != nil {
+		out.follow.Flush()
+	}
+}
+
+func (out *readResponse) writeStatus(data []byte) error {
+	code, err := strconv.Atoi(string(data))
+	if out.started || out.pendingOK || len(data) != 3 || err != nil || code < 200 || code > 599 {
+		return errors.New("invalid or duplicate HTTP status from edge")
+	}
+	// 普通 200 仍需等到首段数据或正常 EOF，避免状态帧后断线产生假成功。
+	if code == http.StatusOK && out.follow == nil {
+		out.pendingOK = true
+		return nil
+	}
+	out.start(code)
+	return nil
 }
 
 func (out *readResponse) Write(data []byte) (int, error) {
-	out.started = true
+	if !out.started {
+		if out.requireStatus && !out.pendingOK {
+			return 0, errors.New("missing HTTP status before data")
+		}
+		if out.firstReply != nil {
+			out.firstReply.Stop()
+		}
+		out.started = true
+	}
 	return out.writer.Write(data)
 }
 
@@ -156,7 +201,7 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 		req.Header.Del(peerHeader)
 		w.Header().Set(peerHeader, "1")
 	}
-	out := &readResponse{writer: w.ResponseWriter}
+	out := &readResponse{writer: w.ResponseWriter, response: w.ResponseWriter}
 	if logs {
 		out.writer = flushwriter.Wrap(w.ResponseWriter)
 		if req.URL.Query().Get("follow") == "true" {
@@ -164,7 +209,7 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 		}
 	}
 
-	// 普通读取只在首段数据或正常 EOF 时提交 200。注销连接后再检查 started，
+	// 新版等待 Edged 的真实状态，旧版沿用首段数据或正常 EOF。注销后检查 started，
 	// 与 Session.ProxyTunnelMessageToApiserver 的读锁同步，避免并发写响应。
 	session, ok := s.tunnel.getSession(key)
 	err := errTunnelClosed
@@ -179,7 +224,9 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 		return
 	}
 	status := http.StatusServiceUnavailable
-	if !errors.Is(err, errTunnelClosed) {
+	if errors.Is(err, context.Canceled) {
+		status = http.StatusGatewayTimeout
+	} else if !errors.Is(err, errTunnelClosed) {
 		status = http.StatusBadGateway
 	}
 	klog.V(2).Infof("CloudStream read unavailable for %s: %v", key, err)
@@ -187,17 +234,22 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 }
 
 func (s *StreamServer) readLocal(session *Session, r *restful.Request, out *readResponse, logs bool) error {
+	// 旧 EdgeCore 在本地拨号失败时可能不会发回任何帧。首个响应后解除时限。
+	ctx, cancel := context.WithCancel(r.Request.Context())
+	defer cancel()
+	out.firstReply = time.AfterFunc(11*time.Second, cancel)
+	defer out.firstReply.Stop()
+	out.requireStatus = session.httpStatus
 	var conn APIServerConnection
 	if logs {
 		var connected func()
-		if out.follow != nil {
+		if out.follow != nil && !session.httpStatus {
 			// 静默容器没有首行可等。发送成功后再刷新响应头，与隧道写数据互斥。
 			connected = func() {
 				session.apiConnlock.Lock()
 				defer session.apiConnlock.Unlock()
 				if !session.tunnelClosed.Load() && !out.started {
-					out.started = true
-					out.follow.Flush()
+					out.start(http.StatusOK)
 				}
 			}
 		}
@@ -206,7 +258,7 @@ func (s *StreamServer) readLocal(session *Session, r *restful.Request, out *read
 			r:            r,
 			flush:        out,
 			session:      session,
-			ctx:          r.Request.Context(),
+			ctx:          ctx,
 			edgePeerStop: make(chan struct{}),
 		}
 	} else {
@@ -214,15 +266,19 @@ func (s *StreamServer) readLocal(session *Session, r *restful.Request, out *read
 			r:            r,
 			writer:       out,
 			session:      session,
-			ctx:          r.Request.Context(),
+			ctx:          ctx,
 			edgePeerStop: make(chan struct{}),
 		}
 	}
 	if _, err := session.AddAPIServerConnection(s, conn); err != nil {
 		return err
 	}
-	defer session.DeleteAPIServerConnection(conn)
-	return conn.Serve()
+	err := conn.Serve()
+	session.DeleteAPIServerConnection(conn)
+	if err == nil && session.httpStatus && !out.started && !out.pendingOK {
+		return errors.New("edge closed without HTTP status")
+	}
+	return err
 }
 
 func (s *StreamServer) getExec(request *restful.Request, response *restful.Response) {
@@ -380,7 +436,7 @@ func (s *StreamServer) getSessionKey(req *http.Request) (string, error) {
 
 	pod, err := kubeClient.Pods(namespaceName).Get(req.Context(), podName, v1.GetOptions{})
 	if err != nil {
-		return "", fmt.Errorf("get pod %s/%s failed: %v", namespaceName, podName, err)
+		return "", fmt.Errorf("get pod %s/%s failed: %w", namespaceName, podName, err)
 	}
 	return pod.Spec.NodeName, nil
 }

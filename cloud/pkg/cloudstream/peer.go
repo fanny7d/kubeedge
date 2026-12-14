@@ -122,16 +122,14 @@ func (s *StreamServer) forwardRead(w http.ResponseWriter, req *http.Request, key
 	}
 	defer resp.Body.Close()
 	// 旧版返回的 200 可能是已关闭隧道，交给调用方尝试其他副本。
-	if resp.StatusCode != http.StatusOK || resp.Header.Get(peerHeader) != "1" {
+	if resp.Header.Get(peerHeader) != "1" || resp.StatusCode < 200 || resp.StatusCode > 599 {
 		return false
 	}
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
-	if result.follow != nil {
-		result.started = true
-		result.follow.Flush()
-	}
+	// 经过归属副本转发时也保留边端错误和空响应的状态。
+	result.start(resp.StatusCode)
 	if _, err := io.Copy(result, resp.Body); err != nil && req.Context().Err() == nil {
 		klog.Warningf("CloudStream response interrupted for %s: %v", key, err)
 		return result.started

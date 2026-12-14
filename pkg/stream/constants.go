@@ -3,6 +3,7 @@ package stream
 const (
 	SessionKeyHostNameOverride = "SessionHostNameOverride"
 	SessionKeyInternalIP       = "SessionInternalIP"
+	SessionKeyHTTPStatus       = "X-KubeEdge-HTTP-Status"
 )
 
 const (
@@ -13,4 +14,6 @@ const (
 	MessageTypeRemoveConnect
 	MessageTypeCloseConnect
 	MessageTypeAttachConnect
+	// 仅在云边双方协商后使用，保持原消息编号不变。
+	MessageTypeHTTPStatus
 )

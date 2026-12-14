@@ -39,6 +39,8 @@ func (m MessageType) String() string {
 		return "ATTACH_CONNECT"
 	case MessageTypeMetricConnect:
 		return "METRIC_CONNECT"
+	case MessageTypeHTTPStatus:
+		return "HTTP_STATUS"
 	case MessageTypeData:
 		return "DATA"
 	case MessageTypeRemoveConnect:
