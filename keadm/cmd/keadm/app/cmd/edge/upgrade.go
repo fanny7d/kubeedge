@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -285,10 +286,72 @@ func copyEdgeCoreBinary(
 	hostPath := filepath.Join(upgradePath(opts.ToVersion), constants.KubeEdgeBinaryName)
 	files := map[string]string{containerFilePath: hostPath}
 	if err := ctrcli.CopyResources(ctx, image, files); err != nil {
-		return "", fmt.Errorf("failed to copy edgecore from %s in the image %s to host %s, err: %v",
-			containerFilePath, image, hostPath, err)
+		// Some containerd installations cannot create a temporary CRI sandbox
+		// while EdgeCore is stopped. The image is already present and can be
+		// copied directly from a read-only containerd snapshot in that case.
+		klog.Warningf("CRI resource copy failed, trying direct containerd snapshot copy: %v", err)
+		if fallbackErr := copyEdgeCoreFromContainerdSnapshot(ctx, image, hostPath); fallbackErr != nil {
+			return "", fmt.Errorf("failed to copy edgecore from %s in the image %s to host %s, CRI err: %v, containerd fallback err: %v",
+				containerFilePath, image, hostPath, err, fallbackErr)
+		}
 	}
 	return hostPath, nil
+}
+
+// copyEdgeCoreFromContainerdSnapshot copies EdgeCore without creating a CRI
+// sandbox. It is a fallback for containerd nodes where RunPodSandbox is
+// unavailable during an EdgeCore stop, while ctr can still mount the pulled
+// installation image.
+func copyEdgeCoreFromContainerdSnapshot(ctx context.Context, image, hostPath string) (retErr error) {
+	if _, err := exec.LookPath("ctr"); err != nil {
+		return fmt.Errorf("ctr is not available: %w", err)
+	}
+	mountDirectory, err := os.MkdirTemp("", "kubeedge-image-mount-")
+	if err != nil {
+		return fmt.Errorf("create image mount directory: %w", err)
+	}
+	defer os.RemoveAll(mountDirectory)
+
+	mounted := false
+	defer func() {
+		if !mounted {
+			return
+		}
+		unmountCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := runCtrCommand(unmountCtx, "-n", "k8s.io", "images", "unmount", mountDirectory); err != nil && retErr == nil {
+			retErr = fmt.Errorf("unmount image snapshot: %w", err)
+		}
+	}()
+
+	mountCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if err := runCtrCommand(mountCtx, "-n", "k8s.io", "images", "mount", image, mountDirectory); err != nil {
+		return fmt.Errorf("mount image with ctr: %w", err)
+	}
+	mounted = true
+
+	sourcePath := filepath.Join(mountDirectory, constants.KubeEdgeUsrBinPath, constants.KubeEdgeBinaryName)
+	info, err := os.Stat(sourcePath)
+	if err != nil {
+		return fmt.Errorf("stat mounted edgecore %s: %w", sourcePath, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("mounted edgecore %s is not a non-empty regular file", sourcePath)
+	}
+	if err := files.AtomicFileCopy(sourcePath, hostPath); err != nil {
+		return fmt.Errorf("copy mounted edgecore to %s: %w", hostPath, err)
+	}
+	return nil
+}
+
+func runCtrCommand(ctx context.Context, args ...string) error {
+	command := exec.CommandContext(ctx, "ctr", args...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ctr %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 // upgradePath returns the path of the upgrade directory.
