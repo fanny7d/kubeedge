@@ -58,6 +58,8 @@ func (s *TunnelSession) startConnection(m *stream.Message) error {
 		con = &stream.EdgedLogsConnection{ReadChan: c.inbox, Stop: c.stop}
 	case stream.MessageTypeMetricConnect:
 		con = &stream.EdgedMetricsConnection{ReadChan: c.inbox, Stop: c.stop}
+	case stream.MessageTypePortForwardConnect:
+		con = &stream.EdgedPortForwardConnection{ReadChan: c.inbox, Stop: c.stop}
 	case stream.MessageTypeExecConnect:
 		con = &stream.EdgedExecConnection{ReadChan: c.inbox, Stop: c.stop}
 	case stream.MessageTypeAttachConnect:

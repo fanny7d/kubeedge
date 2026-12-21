@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"k8s.io/klog/v2"
@@ -34,6 +35,7 @@ import (
 	"github.com/kubeedge/kubeedge/keadm/cmd/keadm/app/cmd/util"
 	"github.com/kubeedge/kubeedge/pkg/containers"
 	upgrdeedge "github.com/kubeedge/kubeedge/pkg/upgrade/edge"
+	"github.com/kubeedge/kubeedge/pkg/util/execs"
 	"github.com/kubeedge/kubeedge/pkg/util/files"
 )
 
@@ -161,7 +163,7 @@ func (executor *upgradeExecutor) upgrade(ctx context.Context, opts UpgradeOption
 	}()
 	// Stop the old Edged before creating the CRI resource-copy sandbox. This is
 	// the bootstrap path for versions that do not yet understand the copy guard.
-	if err := util.KillKubeEdgeBinary(constants.KubeEdgeBinaryName); err != nil {
+	if err := stopEdgeCoreForUpgrade(); err != nil {
 		return fmt.Errorf("failed to stop edgecore, err: %v", err)
 	}
 
@@ -183,6 +185,47 @@ func (executor *upgradeExecutor) upgrade(ctx context.Context, opts UpgradeOption
 	recoveryRequired = false
 	klog.Info("Upgrade process successful")
 	return nil
+}
+
+// stopEdgeCoreForUpgrade stops the systemd unit before creating the temporary
+// CRI copy sandbox. Killing only the process is racy with Restart=always and
+// can leave a new EdgeCore running while the copy container is being used.
+func stopEdgeCoreForUpgrade() error {
+	if !util.HasSystemd() {
+		return util.KillKubeEdgeBinary(constants.KubeEdgeBinaryName)
+	}
+
+	for _, service := range []string{constants.KubeEdgeBinaryName, "edge"} {
+		if err := execs.NewCommand(fmt.Sprintf("systemctl cat %s.service >/dev/null 2>&1", service)).Exec(); err != nil {
+			continue
+		}
+		prefix := "sudo "
+		if os.Geteuid() == 0 {
+			prefix = ""
+		}
+		cmd := execs.NewCommand(fmt.Sprintf("%ssystemctl stop %s.service", prefix, service))
+		if err := cmd.Exec(); err != nil {
+			continue
+		}
+		if err := waitForEdgeCoreExit(); err != nil {
+			return err
+		}
+		return nil
+	}
+	return util.KillKubeEdgeBinary(constants.KubeEdgeBinaryName)
+}
+
+func waitForEdgeCoreExit() error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := execs.NewCommand("pgrep -x edgecore").Exec(); err != nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("edgecore process is still running after systemd stop")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (executor *upgradeExecutor) newReporter(upgradeID, toVersion string) upgrdeedge.Reporter {

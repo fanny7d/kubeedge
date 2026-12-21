@@ -43,11 +43,13 @@ import (
 type StreamServer struct {
 	// nextMessageID indicates the next message id
 	// it starts from 0 , when receive a new apiserver connection and then add 1
-	nextMessageID uint64
-	container     *restful.Container
-	tunnel        *TunnelServer
-	peerTransport http.RoundTripper
-	streamPort    int
+	nextMessageID    uint64
+	container        *restful.Container
+	tunnel           *TunnelServer
+	peerTransport    http.RoundTripper
+	forwardTransport http.RoundTripper
+	forwardAuth      portForwardAuth
+	streamPort       int
 }
 
 func newStreamServer(t *TunnelServer) *StreamServer {
@@ -62,6 +64,14 @@ func (s *StreamServer) installDebugHandler() {
 	ws.Path("/containerLogs")
 	ws.Route(ws.GET("/{podNamespace}/{podID}/{containerName}").
 		To(s.getContainerLogs))
+	s.container.Add(ws)
+
+	ws = new(restful.WebService)
+	ws.Path("/portForward")
+	for _, path := range []string{"/{podNamespace}/{podID}", "/{podNamespace}/{podID}/{uid}"} {
+		ws.Route(ws.GET(path).To(s.getPortForward))
+		ws.Route(ws.POST(path).To(s.getPortForward))
+	}
 	s.container.Add(ws)
 
 	ws = new(restful.WebService)
@@ -454,11 +464,13 @@ func (s *StreamServer) Start() {
 	s.streamPort = int(config.Config.StreamPort)
 	s.peerTransport = newPeerTransport(pool)
 
+	clientCAs := s.configurePortForward(pool, config.Config.TLSStreamCertFile, config.Config.TLSStreamPrivateKeyFile)
+	startK3s(s)
 	streamServer := &http.Server{
 		Addr:    fmt.Sprintf(":%d", config.Config.StreamPort),
 		Handler: s.container,
 		TLSConfig: &tls.Config{
-			ClientCAs: pool,
+			ClientCAs: clientCAs,
 			// Populate PeerCertificates in requests, but don't reject connections without verified certificates
 			ClientAuth: tls.RequestClientCert,
 			MinVersion: tls.VersionTLS12,

@@ -31,10 +31,11 @@ import (
 // And multiple kube-apiserver initiated requests to this edgecore
 type Session struct {
 	// sessionID indicates the unique id of session
-	sessionID  string
-	internalIP string
-	httpStatus bool
-	server     *TunnelServer
+	sessionID   string
+	internalIP  string
+	httpStatus  bool
+	portForward bool
+	server      *TunnelServer
 
 	// tunnel indicates  a tunnel connection between edgecore and cloudcore
 	// default is websocket
@@ -110,6 +111,11 @@ func (s *Session) ProxyTunnelMessageToApiserver(message *stream.Message) error {
 	defer s.apiConnlock.RUnlock()
 	kubeCon, ok := s.apiServerConn[message.ConnectID]
 	if !ok {
+		// A cancelled request may already be unregistered when the edge
+		// acknowledges its close. REMOVE is idempotent, DATA is not.
+		if message.MessageType == stream.MessageTypeRemoveConnect {
+			return nil
+		}
 		return fmt.Errorf("can not find apiServer connection id %v in %v",
 			message.ConnectID, s.String())
 	}

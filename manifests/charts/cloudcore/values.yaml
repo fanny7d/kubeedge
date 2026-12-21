@@ -4,6 +4,12 @@
 appVersion: "1.23.1"
 
 cloudCore:
+  # Kubelet client CA and exact API server certificate CN for /portForward.
+  # Only set k3sSupervisor with the optional single-node k3s build.
+  portForward:
+    existingSecret: ""
+    clientName: ""
+    k3sSupervisor: ""
   replicaCount: 1
   minReadySeconds: 10
   podDisruptionBudget:

@@ -225,6 +225,7 @@ func buildKeadmUpgradeArgs(upgradeReq commontypes.NodeUpgradeJobRequest, opts *o
 		"--toVersion", upgradeReq.Version,
 		"--config", opts.ConfigFile,
 		"--image", upgradeReq.Image,
+		"--image-digest", upgradeReq.ImageDigest,
 	}
 }
 

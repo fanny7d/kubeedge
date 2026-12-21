@@ -28,10 +28,11 @@ import (
 
 func TestBuildKeadmUpgradeArgsDoesNotUseShell(t *testing.T) {
 	upgradeReq := commontypes.NodeUpgradeJobRequest{
-		UpgradeID: "upgrade-1; touch /tmp/pwned",
-		HistoryID: "history-1$(touch /tmp/pwned)",
-		Version:   "v1.23.1; rm -rf /",
-		Image:     "kubeedge/installation-package; touch /tmp/pwned",
+		UpgradeID:   "upgrade-1; touch /tmp/pwned",
+		HistoryID:   "history-1$(touch /tmp/pwned)",
+		Version:     "v1.23.1; rm -rf /",
+		Image:       "kubeedge/installation-package; touch /tmp/pwned",
+		ImageDigest: "sha256:deadbeef",
 	}
 	opts := &options.EdgeCoreOptions{
 		ConfigFile: "/etc/kubeedge/config/edgecore.yaml; touch /tmp/pwned",
@@ -47,6 +48,7 @@ func TestBuildKeadmUpgradeArgsDoesNotUseShell(t *testing.T) {
 		"--toVersion", upgradeReq.Version,
 		"--config", opts.ConfigFile,
 		"--image", upgradeReq.Image,
+		"--image-digest", upgradeReq.ImageDigest,
 	}
 
 	if !reflect.DeepEqual(args, want) {

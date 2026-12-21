@@ -46,6 +46,24 @@ spec:
       - name: cloudcore
         image: {{ .Values.cloudCore.image.repository }}:{{ .Values.cloudCore.image.tag }}
         imagePullPolicy: {{ .Values.cloudCore.image.pullPolicy }}
+        {{- with .Values.cloudCore.portForward }}
+        {{- if .existingSecret }}
+        env:
+        - name: KUBEEDGE_PORTFORWARD_CLIENT_CA
+          value: /etc/portforward/client-ca.crt
+        - name: KUBEEDGE_PORTFORWARD_CLIENT_CN
+          value: {{ required "portForward.clientName is required" .clientName | quote }}
+        {{- if .k3sSupervisor }}
+        {{- if ne (int $.Values.cloudCore.replicaCount) 1 }}
+        {{- fail "K3s egress requires a single CloudCore replica" }}
+        {{- end }}
+        - name: KUBEEDGE_K3S_SUPERVISOR
+          value: {{ .k3sSupervisor | quote }}
+        - name: KUBEEDGE_K3S_CREDENTIALS
+          value: /etc/portforward
+        {{- end }}
+        {{- end }}
+        {{- end }}
         ports:
         - containerPort: 10000
           name: cloudhub
@@ -63,6 +81,13 @@ spec:
           name: tunnelport
           protocol: TCP
         volumeMounts:
+        {{- with .Values.cloudCore.portForward }}
+        {{- if .existingSecret }}
+        - name: portforward
+          mountPath: /etc/portforward
+          readOnly: true
+        {{- end }}
+        {{- end }}
         - name: conf
           mountPath: /etc/kubeedge/config
         - name: certs
@@ -79,6 +104,14 @@ spec:
         resources: {{ toYaml . | nindent 10 }}
         {{- end }} 
       volumes:
+      {{- with .Values.cloudCore.portForward }}
+      {{- if .existingSecret }}
+      - name: portforward
+        secret:
+          secretName: {{ .existingSecret | quote }}
+          defaultMode: 0400
+      {{- end }}
+      {{- end }}
       - name: conf
         configMap:
           name: cloudcore

@@ -186,6 +186,7 @@ func (e *edgestream) TLSClientConnect(url url.URL, tlsConfig *tls.Config) error 
 	header.Add(stream.SessionKeyHostNameOverride, e.hostnameOverride)
 	header.Add(stream.SessionKeyInternalIP, nodeIP)
 	header.Set(stream.SessionKeyHTTPStatus, "1")
+	header.Set(stream.SessionKeyPortForward, "1")
 
 	con, _, err := dial.Dial(url.String(), header)
 	if err != nil {

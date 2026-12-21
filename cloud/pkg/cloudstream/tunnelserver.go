@@ -174,6 +174,7 @@ func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 		apiServerConn: make(map[uint64]APIServerConnection),
 		apiConnlock:   &sync.RWMutex{},
 		sessionID:     hostNameOverride,
+		portForward:   r.HeaderParameter(stream.SessionKeyPortForward) == "1",
 		httpStatus:    r.HeaderParameter(stream.SessionKeyHTTPStatus) == "1",
 		internalIP:    internalIP,
 	}

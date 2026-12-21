@@ -41,6 +41,8 @@ func (m MessageType) String() string {
 		return "METRIC_CONNECT"
 	case MessageTypeHTTPStatus:
 		return "HTTP_STATUS"
+	case MessageTypePortForwardConnect:
+		return "PORT_FORWARD_CONNECT"
 	case MessageTypeData:
 		return "DATA"
 	case MessageTypeRemoveConnect:
@@ -90,8 +92,8 @@ func ReadMessageFromTunnel(r io.Reader) (*Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	klog.V(6).Infof("Receive Tunnel message connectID %d messageType %s data:%v string:[%v]",
-		connectID, MessageType(messageType), data, string(data))
+	klog.V(6).Infof("Receive Tunnel message connectID %d messageType %s bytes %d",
+		connectID, MessageType(messageType), len(data))
 	return &Message{
 		ConnectID:   connectID,
 		MessageType: MessageType(messageType),
