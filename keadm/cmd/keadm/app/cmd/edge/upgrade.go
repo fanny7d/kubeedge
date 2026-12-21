@@ -264,7 +264,7 @@ func prepareEdgeCoreImage(
 		if err != nil {
 			return "", nil, fmt.Errorf("failed to get image digest of %s, err: %v", image, err)
 		}
-		if local != opts.ImageDigest {
+		if string(local) != opts.ImageDigest {
 			return "", nil, fmt.Errorf("image digest of %s is not correct, local: %s, expected: %s",
 				image, local, opts.ImageDigest)
 		}
