@@ -37,6 +37,7 @@ import (
 	"github.com/golang/protobuf/jsonpb"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -85,14 +86,15 @@ var DefaultRunLiteKubelet RunLiteKubelet = kubeletserver.Run
 
 // edged is the main edged implementation.
 type edged struct {
-	enable         bool
-	KubeletServer  *kubeletoptions.KubeletServer
-	KubeletDeps    *kubelet.Dependencies
-	FeatureGate    featuregate.FeatureGate
-	context        context.Context
-	nodeName       string
-	namespace      string
-	heldPodUpdates map[string][]kubelettypes.PodUpdate
+	enable             bool
+	KubeletServer      *kubeletoptions.KubeletServer
+	KubeletDeps        *kubelet.Dependencies
+	FeatureGate        featuregate.FeatureGate
+	context            context.Context
+	nodeName           string
+	namespace          string
+	taskManagerEnabled bool
+	heldPodUpdates     map[string][]kubelettypes.PodUpdate
 }
 
 var _ core.Module = (*edged)(nil)
@@ -172,7 +174,49 @@ func (e *edged) Start() {
 		klog.Info("Start sync pod")
 	}
 
+	// Kubelet only applies NodeLabels when it creates a Node. Existing edge
+	// nodes therefore need an explicit reconcile after EdgeCore starts so that
+	// cloud-side capability detection also works after an upgrade.
+	go e.reconcileTaskManagerCapabilityLabel()
+
 	e.syncPod(e.KubeletDeps.PodConfig)
+}
+
+func (e *edged) reconcileTaskManagerCapabilityLabel() {
+	if e.KubeletDeps == nil || e.KubeletDeps.KubeClient == nil || e.nodeName == "" {
+		return
+	}
+
+	value := constants.TaskManagerEnabledLabelFalse
+	if e.taskManagerEnabled {
+		value = constants.TaskManagerEnabledLabelTrue
+	}
+	patch, err := json.Marshal(map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"labels": map[string]string{constants.TaskManagerEnabledLabelKey: value},
+		},
+	})
+	if err != nil {
+		klog.Errorf("marshal TaskManager capability label patch failed: %v", err)
+		return
+	}
+
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	for {
+		_, err = e.KubeletDeps.KubeClient.CoreV1().Nodes().Patch(
+			context.Background(), e.nodeName, types.MergePatchType, patch, metav1.PatchOptions{})
+		if err == nil {
+			klog.Infof("TaskManager capability label reconciled: %s=%s", constants.TaskManagerEnabledLabelKey, value)
+			return
+		}
+		select {
+		case <-deadline.C:
+			klog.Errorf("reconcile TaskManager capability label failed after retries: %v", err)
+			return
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (e *edged) cleanupContainers() {
@@ -217,9 +261,10 @@ func newEdged(enable bool, nodeName, namespace string, taskManagerEnabled bool) 
 	var err error
 	if !enable {
 		return &edged{
-			enable:    enable,
-			nodeName:  nodeName,
-			namespace: namespace,
+			enable:             enable,
+			nodeName:           nodeName,
+			namespace:          namespace,
+			taskManagerEnabled: taskManagerEnabled,
 		}, nil
 	}
 
@@ -269,14 +314,15 @@ func newEdged(enable bool, nodeName, namespace string, taskManagerEnabled bool) 
 	kubeletDeps.PodConfig = config.NewPodConfig(config.PodConfigNotificationIncremental, kubeletDeps.Recorder, kubeletDeps.PodStartupLatencyTracker)
 
 	ed = &edged{
-		enable:         true,
-		context:        context.Background(),
-		KubeletServer:  &kubeletServer,
-		KubeletDeps:    kubeletDeps,
-		FeatureGate:    utilfeature.DefaultFeatureGate,
-		nodeName:       nodeName,
-		namespace:      namespace,
-		heldPodUpdates: make(map[string][]kubelettypes.PodUpdate),
+		enable:             true,
+		context:            context.Background(),
+		KubeletServer:      &kubeletServer,
+		KubeletDeps:        kubeletDeps,
+		FeatureGate:        utilfeature.DefaultFeatureGate,
+		nodeName:           nodeName,
+		namespace:          namespace,
+		taskManagerEnabled: taskManagerEnabled,
+		heldPodUpdates:     make(map[string][]kubelettypes.PodUpdate),
 	}
 
 	return ed, nil
