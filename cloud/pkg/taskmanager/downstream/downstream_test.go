@@ -25,10 +25,12 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	ops "github.com/kubeedge/api/apis/operations/v1alpha2"
+	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/capability"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
 	taskmsg "github.com/kubeedge/kubeedge/pkg/nodetask/message"
@@ -163,4 +165,24 @@ func TestRetryPendingJobsDispatchesAfterSessionReturns(t *testing.T) {
 		_, err := executor.GetExecutor(ops.ResourceImagePrePullJob, reference)
 		return errors.Is(err, executor.ErrExecutorNotExists)
 	}, time.Second, time.Millisecond)
+}
+
+func TestDispatchJobHoldsNodeWithoutTaskManagerCapability(t *testing.T) {
+	previous := taskManagerCapabilityForNode
+	taskManagerCapabilityForNode = func(string) capability.State { return capability.Disabled }
+	t.Cleanup(func() { taskManagerCapabilityForNode = previous })
+
+	job := &ops.ImagePrePullJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "capability-job", UID: "capability-uid"},
+		Status: ops.ImagePrePullJobStatus{
+			NodeStatus: []ops.ImagePrePullNodeTaskStatus{{NodeName: "disabled-node", Phase: ops.NodeTaskPhasePending}},
+		},
+	}
+	wrapped, err := wrap.WithEventObj(job)
+	require.NoError(t, err)
+	dispatchJob(context.Background(), &ImagePrePullJobHandler{logger: klog.Background()}, wrapped,
+		[]string{"disabled-node"}, sets.New("disabled-node"), nil)
+
+	_, err = executor.GetExecutor(ops.ResourceImagePrePullJob, taskmsg.JobReference(job.Name, job.UID))
+	require.ErrorIs(t, err, executor.ErrExecutorNotExists)
 }

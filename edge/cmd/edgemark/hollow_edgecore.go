@@ -116,7 +116,7 @@ func run(config *hollowEdgeNodeConfig) {
 		return kubeletapp.RunKubelet(ctx, s, kubeDeps)
 	}
 
-	edged.Register(c.Modules.Edged)
+	edged.Register(c.Modules.Edged, c.Modules.TaskManager != nil && c.Modules.TaskManager.Enable)
 	edgehub.Register(c.Modules.EdgeHub, c.Modules.Edged.HostnameOverride)
 	metamanager.Register(c.Modules.MetaManager)
 

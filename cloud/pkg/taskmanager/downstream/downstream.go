@@ -31,6 +31,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodes"
+	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/capability"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/executor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/taskmanager/wrap"
 )
@@ -63,6 +64,11 @@ const (
 var (
 	// downstreamHandlers is the map of downstream handlers.
 	downstreamHandlers = make(map[string]DownstreamHandler)
+
+	// taskManagerCapabilityForNode is installed once the Kubernetes node
+	// informer is available. Keeping it nil before Start preserves unit-test
+	// isolation and treats the pre-capability rollout as legacy behavior.
+	taskManagerCapabilityForNode func(string) capability.State
 )
 
 // Init registers the downstream handlers.
@@ -119,6 +125,14 @@ func hasLocalSession(node string) bool {
 
 // Start starts the downstream handlers.
 func Start(ctx context.Context) {
+	nodeLister := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Nodes().Lister()
+	taskManagerCapabilityForNode = func(nodeName string) capability.State {
+		node, err := nodeLister.Get(nodeName)
+		if err != nil {
+			return capability.Unknown
+		}
+		return capability.TaskManagerState(node)
+	}
 	for _, handler := range downstreamHandlers {
 		go watchJobDownstream(ctx, handler)
 	}
@@ -197,6 +211,14 @@ func dispatchJob(ctx context.Context, handler DownstreamHandler, job wrap.NodeJo
 			continue
 		}
 		logger := handler.Logger().WithValues("type", job.ResourceType(), "jobname", job.Name())
+		if taskManagerCapabilityForNode != nil {
+			state := taskManagerCapabilityForNode(task.NodeName())
+			if state != capability.Enabled {
+				logger.Info("holding node task until EdgeCore TaskManager capability is enabled",
+					"node", task.NodeName(), "capability", state)
+				continue
+			}
+		}
 		exec, loaded, err := executor.NewNodeTaskExecutor(ctx, job, handler.UpdateNodeTaskStatus, send)
 		if err != nil {
 			logger.Error(err, "failed to create node task executor")

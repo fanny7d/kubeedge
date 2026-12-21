@@ -75,4 +75,12 @@ const (
 
 	EdgeNodeRoleKey   = "node-role.kubernetes.io/edge"
 	EdgeNodeRoleValue = ""
+
+	// TaskManagerEnabledLabelKey records the effective EdgeCore TaskManager
+	// capability. It is written by EdgeCore when it registers the node so the
+	// cloud side does not have to infer a config value from the Kubernetes node
+	// version.
+	TaskManagerEnabledLabelKey   = "kubeedge.io/taskmanager-enabled"
+	TaskManagerEnabledLabelTrue  = "true"
+	TaskManagerEnabledLabelFalse = "false"
 )

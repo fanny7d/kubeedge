@@ -100,9 +100,10 @@ var _ core.Module = (*edged)(nil)
 const holdUpgradeLabel = "edge.kubeedge.io/hold-upgrade"
 
 // Register register edged
-func Register(e *v1alpha2.Edged) {
+func Register(e *v1alpha2.Edged, taskManagerEnabled ...bool) {
 	edgedconfig.InitConfigure(e)
-	edged, err := newEdged(e.Enable, e.HostnameOverride, e.RegisterNodeNamespace)
+	enabled := len(taskManagerEnabled) > 0 && taskManagerEnabled[0]
+	edged, err := newEdged(e.Enable, e.HostnameOverride, e.RegisterNodeNamespace, enabled)
 	if err != nil {
 		klog.Errorf("init new edged error, %v", err)
 		os.Exit(1)
@@ -211,7 +212,7 @@ func (e *edged) cleanupContainers() {
 }
 
 // newEdged creates new edged object and initialises it
-func newEdged(enable bool, nodeName, namespace string) (*edged, error) {
+func newEdged(enable bool, nodeName, namespace string, taskManagerEnabled bool) (*edged, error) {
 	var ed *edged
 	var err error
 	if !enable {
@@ -231,6 +232,7 @@ func newEdged(enable bool, nodeName, namespace string) (*edged, error) {
 		return nil, fmt.Errorf("failed to construct kubelet configuration")
 	}
 	edgedconfig.ConvertConfigEdgedFlagToConfigKubeletFlag(&edgedconfig.Config.TailoredKubeletFlag, &kubeletFlags)
+	kubeletFlags.NodeLabels = SetTaskManagerCapabilityLabel(kubeletFlags.NodeLabels, taskManagerEnabled)
 
 	// set feature gates from initial flags-based config
 	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(kubeletConfig.FeatureGates); err != nil {
