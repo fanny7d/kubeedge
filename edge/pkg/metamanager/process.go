@@ -42,8 +42,8 @@ func feedbackError(err error, request model.Message) {
 	}
 }
 
-func feedbackResponse(message *model.Message, parentID string, resp *model.Message) {
-	resp.BuildHeader(resp.GetID(), parentID, resp.GetTimestamp())
+func feedbackResponse(message, resp *model.Message) {
+	resp.BuildHeader(resp.GetID(), message.GetID(), resp.GetTimestamp())
 	sendToEdged(resp, message.IsSync())
 	respToCloud := message.NewRespByMessage(resp, OK)
 	sendToCloud(respToCloud)
@@ -388,15 +388,26 @@ func (m *metaManager) processQuery(message model.Message) {
 	}
 }
 
+// Keep a lost node heartbeat from blocking renewal across a reconnect. The
+// default 60s remote query timeout exceeds the default 40s node lease.
+func remoteQueryTimeout(resource string, configured time.Duration) time.Duration {
+	const leasePrefix = corev1.NamespaceNodeLease + "/" + model.ResourceTypeLease + "/"
+	if strings.HasPrefix(resource, leasePrefix) && (configured <= 0 || configured > 10*time.Second) {
+		return 10 * time.Second
+	}
+	return configured
+}
+
 func (m *metaManager) processRemote(message model.Message) {
 	go func() {
-		// TODO: retry
-		originalID := message.GetID()
-		message.UpdateID()
+		// Only the upstream hop gets a new ID. Local errors must reach the
+		// original synchronous caller, whose response channel uses message.ID.
+		upstream := message
+		upstream.UpdateID()
+		timeout := remoteQueryTimeout(message.GetResource(), time.Duration(metaManagerConfig.Config.RemoteQueryTimeout)*time.Second)
 		resp, err := beehiveContext.SendSync(
 			string(metaManagerConfig.Config.ContextSendModule),
-			message,
-			time.Duration(metaManagerConfig.Config.RemoteQueryTimeout)*time.Second)
+			upstream, timeout)
 		if err != nil {
 			klog.Errorf("process remote failed, req[%s], err: %v", msgDebugInfo(&message), err)
 			feedbackError(fmt.Errorf("failed to process remote: %s", err), message)
@@ -406,13 +417,13 @@ func (m *metaManager) processRemote(message model.Message) {
 		content, ok := resp.GetContent().(string)
 		if ok && content == constants.MessageSuccessfulContent {
 			klog.V(4).Infof("process remote successfully")
-			feedbackResponse(&message, originalID, &resp)
+			feedbackResponse(&message, &resp)
 			return
 		}
 		errContent, ok := resp.GetContent().(error)
 		if ok {
 			klog.V(4).Infof("process remote err: %v", errContent)
-			feedbackResponse(&message, originalID, &resp)
+			feedbackResponse(&message, &resp)
 			return
 		}
 		mapContent, ok := resp.GetContent().(map[string]interface{})
@@ -420,7 +431,7 @@ func (m *metaManager) processRemote(message model.Message) {
 		if ok && isObjectResp(mapContent) {
 			if mapContent["Err"] != nil {
 				klog.V(4).Infof("process remote objResp err: %v", mapContent["Err"])
-				feedbackResponse(&message, originalID, &resp)
+				feedbackResponse(&message, &resp)
 				return
 			}
 			klog.V(4).Infof("process remote objResp: %+v", mapContent["Object"])
@@ -430,7 +441,7 @@ func (m *metaManager) processRemote(message model.Message) {
 			feedbackError(err, message)
 			return
 		}
-		feedbackResponse(&message, originalID, &resp)
+		feedbackResponse(&message, &resp)
 	}()
 }
 
