@@ -100,6 +100,9 @@ func (conn *WSConnection) handleRawData() {
 }
 
 func (conn *WSConnection) handleMessage() {
+	// ReadMessage waits on the FIFO, not the socket. Wake the consumer on
+	// transport failure even if the caller has not called Close yet.
+	defer conn.messageFifo.Close()
 	for {
 		msg := &model.Message{}
 		err := lane.NewLane(api.ProtocolTypeWS, conn.wsConn).ReadMessage(msg)

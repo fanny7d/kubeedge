@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kubeedge/beehive/pkg/common"
-	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	cloudmodules "github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
@@ -130,7 +129,7 @@ func TestDispatch(t *testing.T) {
 	}
 
 	msghandler.RegisterHandlers()
-	hub := &EdgeHub{}
+	hub := &hubSession{}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			handleLog = ""
@@ -203,12 +202,12 @@ func TestRouteToEdge(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
 	mockAdapter := edgehub.NewMockAdapter(mockCtrl)
-	hub := newEdgeHub(true)
+	hub := &hubSession{}
 	hub.chClient = mockAdapter
 
 	tests := []struct {
 		name         string
-		hub          *EdgeHub
+		hub          *hubSession
 		receiveTimes int
 	}{
 		{
@@ -233,10 +232,12 @@ func TestRouteToEdge(t *testing.T) {
 			mockAdapter.EXPECT().Receive().
 				Return(*model.NewMessage(""), errors.New("Connection Refused")).
 				Times(1)
+			tt.hub.disconnected = make(chan struct{})
 			go tt.hub.routeToEdge()
-			stop := <-tt.hub.reconnectChan
-			if stop != struct{}{} {
-				t.Errorf("TestRouteToEdge error got: %v want: %v", stop, struct{}{})
+			select {
+			case <-tt.hub.disconnected:
+			case <-time.After(time.Second):
+				t.Fatal("reader did not signal transport failure")
 			}
 		})
 	}
@@ -252,7 +253,7 @@ func TestSendToCloud(t *testing.T) {
 	msg.Header.Sync = true
 	tests := []struct {
 		name            string
-		hub             *EdgeHub
+		hub             *hubSession
 		message         model.Message
 		expectedError   string
 		mockError       error
@@ -260,7 +261,7 @@ func TestSendToCloud(t *testing.T) {
 	}{
 		{
 			name: "send to cloud with proper input",
-			hub: &EdgeHub{
+			hub: &hubSession{
 				chClient: mockAdapter,
 			},
 			HeartbeatPeriod: 6,
@@ -270,7 +271,7 @@ func TestSendToCloud(t *testing.T) {
 		},
 		{
 			name: "Wait Error in send to cloud",
-			hub: &EdgeHub{
+			hub: &hubSession{
 				chClient: mockAdapter,
 			},
 			HeartbeatPeriod: 3,
@@ -280,7 +281,7 @@ func TestSendToCloud(t *testing.T) {
 		},
 		{
 			name: "Send Failure in send to cloud",
-			hub: &EdgeHub{
+			hub: &hubSession{
 				chClient: mockAdapter,
 			},
 			HeartbeatPeriod: 3,
@@ -303,77 +304,68 @@ func TestSendToCloud(t *testing.T) {
 	}
 }
 
-// TestRouteToCloud() tests the reception of the message from the beehive framework and forwarding of that message to cloud
 func TestRouteToCloud(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	defer mockCtrl.Finish()
-	mockAdapter := edgehub.NewMockAdapter(mockCtrl)
-	config.Config.MessageQPS = 3
-	config.Config.MessageBurst = 6
-	hub := newEdgeHub(true)
-	hub.chClient = mockAdapter
+	ctrl := gomock.NewController(t)
+	client := edgehub.NewMockAdapter(ctrl)
+	hub := hubSession{chClient: client}
+	out := make(chan model.Message, 1)
+	msg := *model.NewMessage("").BuildHeader("test_id", "", 1)
+	out <- msg
+	gomock.InOrder(
+		client.EXPECT().Send(gomock.Any()).Return(nil),
+		client.EXPECT().Send(msg).Return(errors.New("connection refused")),
+	)
+	hub.routeToCloud(out, nil, time.Hour)
+}
 
-	tests := []struct {
-		name string
-		hub  *EdgeHub
-	}{
-		{
-			name: "Route to cloud with valid input",
-			hub:  hub,
-		},
+func TestKeepalive(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := edgehub.NewMockAdapter(ctrl)
+	hub := hubSession{chClient: client}
+	count := 0
+	client.EXPECT().Send(gomock.Any()).DoAndReturn(func(msg model.Message) error {
+		require.Equal(t, message.OperationKeepalive, msg.GetOperation())
+		require.Equal(t, "ping", msg.GetContent())
+		count++
+		if count == 2 {
+			return errors.New("heartbeat write failed")
+		}
+		return nil
+	}).Times(2)
+	hub.routeToCloud(nil, nil, 10*time.Millisecond)
+}
+
+func TestSessionDisconnectIsolation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := edgehub.NewMockAdapter(ctrl)
+	old := hubSession{chClient: client, disconnected: make(chan struct{})}
+	next := hubSession{chClient: client, disconnected: make(chan struct{})}
+	client.EXPECT().Receive().Return(model.Message{}, errors.New("old read failed"))
+	old.routeToEdge()
+	client.EXPECT().Send(gomock.Any()).Return(nil).Times(2)
+	out := make(chan model.Message)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		next.routeToCloud(out, nil, time.Hour)
+	}()
+	select {
+	case out <- *model.NewMessage(""):
+	case <-time.After(time.Second):
+		t.Fatal("old reader interrupted new connection")
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockAdapter.EXPECT().Send(gomock.Any()).Return(errors.New("Connection Refused")).AnyTimes()
-
-			core.Register(&EdgeHub{enable: true})
-
-			go tt.hub.routeToCloud()
-			time.Sleep(2 * time.Second)
-
-			msg := model.NewMessage("").BuildHeader("test_id", "", 1)
-			beehiveContext.Send(modules.EdgeHubModuleName, *msg)
-			stopChan := <-tt.hub.reconnectChan
-			if stopChan != struct{}{} {
-				t.Errorf("Error in route to cloud")
-			}
-		})
+	close(next.disconnected)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("writer blocked on empty outgoing queue")
 	}
 }
 
-// TestKeepalive() tests whether ping message sent to the cloud at regular intervals happens properly
-func TestKeepalive(t *testing.T) {
-	CertFile := "/tmp/kubeedge/certs/edge.crt"
-	KeyFile := "/tmp/kubeedge/certs/edge.key"
-
-	mockCtrl := gomock.NewController(t)
-	defer mockCtrl.Finish()
-	mockAdapter := edgehub.NewMockAdapter(mockCtrl)
-	tests := []struct {
-		name string
-		hub  *EdgeHub
-	}{
-		{
-			name: "Heartbeat failure Case",
-			hub: &EdgeHub{
-				chClient:      mockAdapter,
-				reconnectChan: make(chan struct{}),
-			},
-		},
-	}
-	edgeHubConfig := config.Config
-	edgeHubConfig.TLSCertFile = CertFile
-	edgeHubConfig.TLSPrivateKeyFile = KeyFile
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockAdapter.EXPECT().Send(gomock.Any()).Return(nil).Times(1)
-			mockAdapter.EXPECT().Send(gomock.Any()).Return(errors.New("Connection Refused")).Times(1)
-			go tt.hub.keepalive()
-			got := <-tt.hub.reconnectChan
-			if got != struct{}{} {
-				t.Errorf("TestKeepalive() StopChan = %v, want %v", got, struct{}{})
-			}
-		})
+func TestReconnectBackoff(t *testing.T) {
+	delay := time.Duration(0)
+	for _, seconds := range []int{1, 2, 4, 8, 16, 30, 30} {
+		delay = nextBackoff(delay)
+		require.Equal(t, time.Duration(seconds)*time.Second, delay)
 	}
 }

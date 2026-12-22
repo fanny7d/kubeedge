@@ -1,14 +1,15 @@
 package wsclient
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
@@ -18,15 +19,11 @@ import (
 	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/conn"
 )
 
-const (
-	retryCount       = 5
-	cloudAccessSleep = 5 * time.Second
-)
-
 // WebSocketClient a websocket client
 type WebSocketClient struct {
 	config     *WebSocketConfig
 	connection conn.Connection
+	stopProbe  context.CancelFunc
 }
 
 // WebSocketConfig config for websocket
@@ -82,24 +79,33 @@ func (wsc *WebSocketClient) Init() error {
 	exOpts := api.WSClientOption{Header: make(http.Header)}
 	exOpts.Header.Set("node_id", wsc.config.NodeID)
 	exOpts.Header.Set("project_id", wsc.config.ProjectID)
-	client := &wsclient.Client{Options: option, ExOpts: exOpts}
+	return wsc.connect(option, exOpts, 5*time.Second)
+}
 
-	for i := 0; i < retryCount; i++ {
-		connection, err := client.Connect()
-		if err != nil {
-			klog.Errorf("Init websocket connection failed %s", err.Error())
-		} else {
-			wsc.connection = connection
-			klog.Infof("Websocket connect to cloud access successful")
-			return nil
+func (wsc *WebSocketClient) connect(option wsclient.Options, exOpts api.WSClientOption, interval time.Duration) error {
+	// Install the pong handler before Viaduct starts its only reader.
+	exOpts.Callback = func(ws *websocket.Conn, _ *http.Response) {
+		timeout := wsc.config.ReadDeadline
+		if timeout <= 0 || timeout > 10*time.Second {
+			timeout = 10 * time.Second
 		}
-		time.Sleep(cloudAccessSleep)
+		wsc.stopProbe = watchPongs(ws, interval, timeout)
 	}
-	return errors.New("max retry count reached when connecting to cloud")
+	client := &wsclient.Client{Options: option, ExOpts: exOpts}
+	connection, err := client.Connect()
+	if err != nil {
+		return err // EdgeHub owns the retry policy.
+	}
+	wsc.connection = connection
+	klog.Infof("Websocket connect to cloud access successful")
+	return nil
 }
 
 // UnInit closes the websocket connection
 func (wsc *WebSocketClient) UnInit() {
+	if wsc.stopProbe != nil {
+		wsc.stopProbe()
+	}
 	wsc.connection.Close()
 }
 

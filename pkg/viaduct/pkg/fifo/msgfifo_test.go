@@ -149,3 +149,19 @@ func TestMessageFifo_Get_Blocking(t *testing.T) {
 		t.Fatal("Get did not return after Put")
 	}
 }
+
+func TestConcurrentCloseAndPut(t *testing.T) {
+	f := NewMessageFifo()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < cap(f.fifo); i++ {
+			f.Put(&model.Message{})
+		}
+	}()
+	f.Close()
+	<-done
+	f.Put(&model.Message{})
+	for range f.fifo {
+	}
+}

@@ -1,7 +1,7 @@
 package edgehub
 
 import (
-	"sync"
+	"math/rand"
 	"time"
 
 	"k8s.io/client-go/util/flowcontrol"
@@ -10,6 +10,7 @@ import (
 	"github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
 	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
+	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/certificate"
 	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/clients"
@@ -20,12 +21,9 @@ import (
 
 // EdgeHub defines edgehub object structure
 type EdgeHub struct {
-	certManager   certificate.CertManager
-	chClient      clients.Adapter
-	reconnectChan chan struct{}
-	rateLimiter   flowcontrol.RateLimiter
-	keeperLock    sync.RWMutex
-	enable        bool
+	certManager certificate.CertManager
+	rateLimiter flowcontrol.RateLimiter
+	enable      bool
 }
 
 var _ core.Module = (*EdgeHub)(nil)
@@ -45,8 +43,7 @@ func NewCertSyncChannel() map[string]chan bool {
 func newEdgeHub(enable bool) *EdgeHub {
 	NewCertSyncChannel()
 	return &EdgeHub{
-		enable:        enable,
-		reconnectChan: make(chan struct{}),
+		enable: enable,
 		rateLimiter: flowcontrol.NewTokenBucketRateLimiter(
 			float32(config.Config.EdgeHub.MessageQPS),
 			int(config.Config.EdgeHub.MessageBurst)),
@@ -97,55 +94,51 @@ func (eh *EdgeHub) Start() {
 		close(v)
 	}
 
-	go eh.ifRotationDone()
-
-	for {
-		select {
-		case <-beehiveContext.Done():
-			klog.Warning("EdgeHub stop")
-			return
-		default:
-		}
-		err := eh.initial()
+	// Beehive Receive cannot be cancelled. Keep one consumer for the lifetime
+	// of the module, so a reconnect cannot leave an old writer waiting for work.
+	outgoing := make(chan model.Message)
+	go eh.receiveFromEdge(outgoing)
+	var rotated <-chan struct{}
+	if eh.certManager.RotateCertificates {
+		rotated = eh.certManager.Done
+	}
+	interval := time.Duration(config.Config.Heartbeat) * time.Second
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	var backoff time.Duration
+	for beehiveContext.GetContext().Err() == nil {
+		client, err := clients.GetClient()
 		if err != nil {
 			klog.Exitf("failed to init controller: %v", err)
 			return
 		}
-
-		waitTime := time.Duration(config.Config.Heartbeat) * time.Second * 2
-
-		err = eh.chClient.Init()
-		if err != nil {
-			klog.Errorf("connection failed: %v, will reconnect after %s", err, waitTime.String())
-			time.Sleep(waitTime)
-			continue
-		}
-		// execute hook func after connect
-		eh.pubConnectInfo(true)
-		go eh.routeToEdge()
-		go eh.routeToCloud()
-		go eh.keepalive()
-
-		// wait the stop signal
-		// stop authinfo manager/websocket connection
-		<-eh.reconnectChan
-		eh.chClient.UnInit()
-
-		// execute hook fun after disconnect
-		eh.pubConnectInfo(false)
-
-		// sleep one period of heartbeat, then try to connect cloud hub again
-		klog.Warningf("connection is broken, will reconnect after %s", waitTime.String())
-		time.Sleep(waitTime)
-
-		// clean channel
-	clean:
-		for {
-			select {
-			case <-eh.reconnectChan:
-			default:
-				break clean
+		if err = client.Init(); err != nil {
+			klog.Errorf("connection failed: %v", err)
+		} else {
+			started := time.Now()
+			eh.pubConnectInfo(true)
+			session := hubSession{chClient: client, disconnected: make(chan struct{})}
+			go session.routeToEdge()
+			session.routeToCloud(outgoing, rotated, interval)
+			client.UnInit()
+			eh.pubConnectInfo(false)
+			if time.Since(started) >= 30*time.Second {
+				backoff = 0
 			}
 		}
+		backoff = nextBackoff(backoff)
+		// Jitter reconnects after a shared outage.
+		delay := backoff/2 + time.Duration(rand.Int63n(int64(backoff/2)))
+		klog.Warningf("EdgeHub will reconnect after %s", delay)
+		select {
+		case <-beehiveContext.Done():
+			return
+		case <-time.After(delay):
+		}
 	}
+}
+
+func nextBackoff(previous time.Duration) time.Duration {
+	return min(30*time.Second, max(time.Second, 2*previous))
 }

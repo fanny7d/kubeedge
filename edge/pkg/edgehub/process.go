@@ -1,7 +1,6 @@
 package edgehub
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	messagepkg "github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/clients"
-	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/config"
 	msghandler "github.com/kubeedge/kubeedge/edge/pkg/edgehub/messagehandler"
 )
 
@@ -24,22 +22,18 @@ var (
 	longThrottleLatency = 1 * time.Second
 )
 
-func (eh *EdgeHub) initial() (err error) {
-	cloudHubClient, err := clients.GetClient()
-	if err != nil {
-		return err
-	}
-
-	eh.chClient = cloudHubClient
-
-	return nil
+// Each reader signals only its own writer, even if it exits after a redial.
+type hubSession struct {
+	chClient     clients.Adapter
+	disconnected chan struct{}
 }
 
-func (eh *EdgeHub) dispatch(message model.Message) error {
+func (eh *hubSession) dispatch(message model.Message) error {
 	return msghandler.ProcessHandler(message, eh.chClient)
 }
 
-func (eh *EdgeHub) routeToEdge() {
+func (eh *hubSession) routeToEdge() {
+	defer close(eh.disconnected)
 	for {
 		select {
 		case <-beehiveContext.Done():
@@ -50,7 +44,6 @@ func (eh *EdgeHub) routeToEdge() {
 		message, err := eh.chClient.Receive()
 		if err != nil {
 			klog.Errorf("websocket read error: %v", err)
-			eh.reconnectChan <- struct{}{}
 			return
 		}
 		klog.V(4).Infof("[edgehub/routeToEdge] receive msg from cloud, msg: %+v", message)
@@ -60,11 +53,9 @@ func (eh *EdgeHub) routeToEdge() {
 	}
 }
 
-func (eh *EdgeHub) sendToCloud(message model.Message) error {
-	eh.keeperLock.Lock()
+func (eh *hubSession) sendToCloud(message model.Message) error {
 	klog.V(4).Infof("[edgehub/sendToCloud] send msg to cloud, msg: %+v", message)
 	err := eh.chClient.Send(message)
-	eh.keeperLock.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to send message, error: %v", err)
 	}
@@ -72,7 +63,7 @@ func (eh *EdgeHub) sendToCloud(message model.Message) error {
 	return nil
 }
 
-func (eh *EdgeHub) routeToCloud() {
+func (eh *EdgeHub) receiveFromEdge(outgoing chan<- model.Message) {
 	for {
 		select {
 		case <-beehiveContext.Done():
@@ -93,37 +84,41 @@ func (eh *EdgeHub) routeToCloud() {
 			continue
 		}
 
-		// post message to cloud hub
-		err = eh.sendToCloud(message)
-		if err != nil {
-			klog.Errorf("failed to send message to cloud: %v", err)
-			eh.reconnectChan <- struct{}{}
+		select {
+		case <-beehiveContext.Done():
 			return
+		case outgoing <- message:
 		}
 	}
 }
 
-func (eh *EdgeHub) keepalive() {
-	for {
-		select {
-		case <-beehiveContext.Done():
-			klog.Warning("EdgeHub KeepAlive stop")
-			return
-		default:
-		}
-		msg := model.NewMessage("").
+// Serialize application heartbeats and data on a single writer. The WebSocket
+// control probe runs independently, so even a stalled data write can be aborted.
+func (eh *hubSession) routeToCloud(outgoing <-chan model.Message, rotated <-chan struct{}, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	heartbeat := func() model.Message {
+		return *model.NewMessage("").
 			BuildRouter(modules.EdgeHubModuleName, "resource", "node", messagepkg.OperationKeepalive).
 			FillBody("ping")
-
-		// post message to cloud hub
-		err := eh.sendToCloud(*msg)
-		if err != nil {
-			klog.Errorf("websocket write error: %v", err)
-			eh.reconnectChan <- struct{}{}
+	}
+	message := heartbeat()
+	for {
+		if err := eh.sendToCloud(message); err != nil {
+			klog.Errorf("failed to send message to cloud: %v", err)
 			return
 		}
-
-		time.Sleep(time.Duration(config.Config.Heartbeat) * time.Second)
+		select {
+		case <-beehiveContext.Done():
+			return
+		case <-rotated:
+			return
+		case <-eh.disconnected:
+			return
+		case <-ticker.C:
+			message = heartbeat()
+		case message = <-outgoing:
+		}
 	}
 }
 
@@ -146,19 +141,10 @@ func (eh *EdgeHub) pubConnectInfo(isConnected bool) {
 	}
 }
 
-func (eh *EdgeHub) ifRotationDone() {
-	if eh.certManager.RotateCertificates {
-		for {
-			<-eh.certManager.Done
-			eh.reconnectChan <- struct{}{}
-		}
-	}
-}
-
 func (eh *EdgeHub) tryThrottle(msgID string) error {
 	now := time.Now()
 
-	err := eh.rateLimiter.Wait(context.TODO())
+	err := eh.rateLimiter.Wait(beehiveContext.GetContext())
 	if err != nil {
 		return err
 	}

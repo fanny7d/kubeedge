@@ -11,8 +11,9 @@ import (
 )
 
 type MessageFifo struct {
-	fifo      chan model.Message
-	closeOnce sync.Once
+	fifo   chan model.Message
+	mu     sync.Mutex
+	closed bool
 }
 
 // set the fifo capacity to MessageFiFoSizeMax
@@ -24,11 +25,19 @@ func NewMessageFifo() *MessageFifo {
 
 // Put put the message into fifo
 func (f *MessageFifo) Put(msg *model.Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
 	select {
 	case f.fifo <- *msg:
 	default:
-		// discard the old message
-		<-f.fifo
+		// A concurrent consumer may already have drained the channel.
+		select {
+		case <-f.fifo:
+		default:
+		}
 		// push into fifo
 		f.fifo <- *msg
 		klog.Warning("too many message received, fifo overflow")
@@ -47,7 +56,10 @@ func (f *MessageFifo) Get(msg *model.Message) error {
 }
 
 func (f *MessageFifo) Close() {
-	f.closeOnce.Do(func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.closed = true
 		close(f.fifo)
-	})
+	}
 }
