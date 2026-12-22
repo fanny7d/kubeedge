@@ -28,6 +28,7 @@ import (
 func TestEdgeStreamReconnectBackoff(t *testing.T) {
 	backoff := newEdgeStreamReconnectBackoff(0)
 	want := []time.Duration{
+		time.Second,
 		2 * time.Second,
 		4 * time.Second,
 		8 * time.Second,
@@ -50,8 +51,8 @@ func TestResetEdgeStreamReconnectBackoff(t *testing.T) {
 		if resetEdgeStreamReconnectBackoff(&backoff, edgeStreamStableSessionDuration-time.Second) {
 			t.Fatal("short session unexpectedly reset reconnect backoff")
 		}
-		if got := backoff.Step(); got != 8*time.Second {
-			t.Fatalf("expected accumulated 8s delay, got %s", got)
+		if got := backoff.Step(); got != 4*time.Second {
+			t.Fatalf("expected accumulated 4s delay, got %s", got)
 		}
 	})
 

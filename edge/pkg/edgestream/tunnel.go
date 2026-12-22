@@ -20,7 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -39,14 +42,50 @@ type TunnelSession struct {
 	mu        sync.Mutex
 	closed    bool
 	localCons map[uint64]*localConnection
+
+	pingInterval time.Duration
+	writeTimeout time.Duration
+	sent         atomic.Uint64
+	// Written by the sole WebSocket reader, inspected after serve returns.
+	healthyFor time.Duration
 }
 
 func NewTunnelSession(c *websocket.Conn) *TunnelSession {
-	// 半开连接没有读错误，依靠 Pong 续期来触发重连。
-	renew := func(string) error { return c.SetReadDeadline(time.Now().Add(45 * time.Second)) }
-	_ = renew("")
-	c.SetPongHandler(renew)
-	return &TunnelSession{Tunnel: stream.NewDefaultTunnel(c), localCons: make(map[uint64]*localConnection)}
+	return newTunnelSession(c, 0, 0)
+}
+
+func newTunnelSession(c *websocket.Conn, readTimeout, writeTimeout time.Duration) *TunnelSession {
+	if readTimeout <= 0 {
+		readTimeout = 15 * time.Second
+	}
+	if writeTimeout <= 0 {
+		writeTimeout = 5 * time.Second
+	}
+	s := &TunnelSession{
+		Tunnel:       stream.NewDefaultTunnel(c),
+		localCons:    make(map[uint64]*localConnection),
+		pingInterval: min(2*time.Second, readTimeout/4),
+		writeTimeout: min(writeTimeout, readTimeout, 5*time.Second),
+	}
+	var first time.Time
+	var acknowledged uint64
+	// Accept delayed replies while newer probes are in flight. Duplicate,
+	// unsolicited or replayed pongs cannot keep a half-open connection alive.
+	_ = c.SetReadDeadline(time.Now().Add(readTimeout))
+	c.SetPongHandler(func(payload string) error {
+		seq, err := strconv.ParseUint(payload, 10, 64)
+		if err != nil || seq <= acknowledged || seq > s.sent.Load() {
+			return nil
+		}
+		acknowledged = seq
+		now := time.Now()
+		if first.IsZero() {
+			first = now
+		}
+		s.healthyFor = now.Sub(first)
+		return c.SetReadDeadline(now.Add(readTimeout))
+	})
+	return s
 }
 
 // 先注册再异步请求 Edged，避免紧随创建帧的取消或输入被丢弃。
@@ -141,32 +180,36 @@ func (s *TunnelSession) removeLocked(id uint64) {
 }
 
 func (s *TunnelSession) startPing(ctx context.Context) {
-	t := time.NewTicker(time.Second * 5)
-	defer t.Stop()
-
-	for {
+	// Probe immediately, then stagger control frames across the fleet.
+	for ctx.Err() == nil {
+		seq := s.sent.Add(1)
+		payload := strconv.AppendUint(nil, seq, 10)
+		if err := s.Tunnel.WriteControl(websocket.PingMessage, payload, time.Now().Add(s.writeTimeout)); err != nil {
+			if ctx.Err() == nil {
+				klog.Errorf("EdgeStream ping failed: %v", err)
+				s.Close()
+			}
+			return
+		}
+		delay := s.pingInterval + time.Duration(rand.Float64()*float64(s.pingInterval)/4)
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			err := s.Tunnel.WriteControl(websocket.PingMessage, []byte("ping you"), time.Now().Add(time.Second))
-			if err != nil {
-				klog.Errorf("write ping message error %v", err)
-				s.Close()
-				return
-			}
+		case <-time.After(delay):
 		}
 	}
 }
 
 func (s *TunnelSession) Serve() error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer func() {
-		cancel()
-		s.Close()
-		klog.Info("Close tunnel session successfully")
-	}()
+	return s.serve(context.Background())
+}
 
+func (s *TunnelSession) serve(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer s.Close()
+	stop := context.AfterFunc(ctx, s.Close)
+	defer stop()
 	go s.startPing(ctx)
 
 	for {

@@ -17,8 +17,10 @@ limitations under the License.
 package edgestream
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -39,12 +41,12 @@ import (
 )
 
 const (
-	edgeStreamInitialReconnectDelay = 2 * time.Second
+	edgeStreamInitialReconnectDelay = time.Second
 	edgeStreamMaxReconnectDelay     = 30 * time.Second
-	edgeStreamStableSessionDuration = time.Minute
+	edgeStreamStableSessionDuration = 8 * time.Second
 	edgeStreamReconnectFactor       = 2.0
 	edgeStreamReconnectJitter       = 0.2
-	edgeStreamReconnectSteps        = 5
+	edgeStreamReconnectSteps        = 6
 )
 
 type edgestream struct {
@@ -111,24 +113,21 @@ func (e *edgestream) Start() {
 		Certificates:       []tls.Certificate{cert},
 	}
 
+	ctx := beehiveContext.GetContext()
 	backoff := newEdgeStreamReconnectBackoff(edgeStreamReconnectJitter)
-	for {
-		delay := backoff.Step()
-		if !waitForEdgeStreamReconnect(beehiveContext.Done(), delay) {
+	for ctx.Err() == nil {
+		// The first attempt is immediate. Dial time and a silent peer must
+		// never be counted as evidence of a stable session.
+		healthyFor, err := e.connect(ctx, serverURL, tlsConfig)
+		if ctx.Err() != nil {
 			return
 		}
-
-		started := time.Now()
-		err := e.TLSClientConnect(serverURL, tlsConfig)
-		sessionDuration := time.Since(started)
-		if resetEdgeStreamReconnectBackoff(&backoff, sessionDuration) {
-			klog.V(2).Infof("Reset EdgeStream reconnect backoff after a stable session lasting %s", sessionDuration.Round(time.Second))
+		resetEdgeStreamReconnectBackoff(&backoff, healthyFor)
+		delay := backoff.Step()
+		klog.Warningf("EdgeStream tunnel ended (confirmed uptime %s): %v, retrying in %s", healthyFor.Round(time.Millisecond), err, delay)
+		if !waitForEdgeStreamReconnect(ctx.Done(), delay) {
+			return
 		}
-		if err != nil {
-			klog.Warningf("EdgeStream connection ended after %s: %v; next retry base delay is %s", sessionDuration.Round(time.Second), err, backoff.Duration)
-			continue
-		}
-		klog.Warningf("EdgeStream connection ended without an error after %s; next retry base delay is %s", sessionDuration.Round(time.Second), backoff.Duration)
 	}
 }
 
@@ -161,7 +160,7 @@ func waitForEdgeStreamReconnect(stop <-chan struct{}, delay time.Duration) bool 
 	}
 }
 
-func (e *edgestream) TLSClientConnect(url url.URL, tlsConfig *tls.Config) error {
+func (e *edgestream) connect(ctx context.Context, url url.URL, tlsConfig *tls.Config) (time.Duration, error) {
 	klog.V(2).Info("Start a new tunnel stream connection ...")
 
 	// If the node IP address is not specified in the configuration file,
@@ -170,7 +169,7 @@ func (e *edgestream) TLSClientConnect(url url.URL, tlsConfig *tls.Config) error 
 	if e.nodeIP == "" {
 		ip, err := util.GetLocalIP(util.GetHostname())
 		if err != nil {
-			return fmt.Errorf("failed to get Local IP address: %v", err)
+			return 0, fmt.Errorf("failed to get Local IP address: %v", err)
 		}
 		klog.Infof("get node local IP address successfully: %s", ip)
 		nodeIP = ip
@@ -178,7 +177,10 @@ func (e *edgestream) TLSClientConnect(url url.URL, tlsConfig *tls.Config) error 
 		nodeIP = e.nodeIP
 	}
 
+	// Bound TCP establishment separately, so a blackholed address cannot
+	// consume the entire TLS/WebSocket handshake budget.
 	dial := websocket.Dialer{
+		NetDialContext:   (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
 		TLSClientConfig:  tlsConfig,
 		HandshakeTimeout: time.Duration(config.Config.HandshakeTimeout) * time.Second,
 	}
@@ -188,13 +190,12 @@ func (e *edgestream) TLSClientConnect(url url.URL, tlsConfig *tls.Config) error 
 	header.Set(stream.SessionKeyHTTPStatus, "1")
 	header.Set(stream.SessionKeyPortForward, "1")
 
-	con, _, err := dial.Dial(url.String(), header)
+	con, _, err := dial.DialContext(ctx, url.String(), header)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", url.String(), err)
+		return 0, fmt.Errorf("dial %s: %w", url.String(), err)
 	}
-	session := NewTunnelSession(con)
-	if err := session.Serve(); err != nil {
-		return fmt.Errorf("serve tunnel session: %w", err)
-	}
-	return nil
+	session := newTunnelSession(con, time.Duration(config.Config.ReadDeadline)*time.Second, time.Duration(config.Config.WriteDeadline)*time.Second)
+	klog.Infof("EdgeStream tunnel connected to %s", con.RemoteAddr())
+	err = session.serve(ctx)
+	return session.healthyFor, err
 }
