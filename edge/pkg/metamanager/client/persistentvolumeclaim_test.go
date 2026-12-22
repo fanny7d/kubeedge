@@ -22,14 +22,12 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
-	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 )
 
@@ -37,18 +35,6 @@ import (
 const (
 	testPVCName = "test-pvc"
 )
-
-// setupTest creates common test objects and returns them
-func setupTest(t *testing.T) (*assert.Assertions, SendInterface, *persistentvolumeclaims, *gomonkey.Patches) {
-	a := assert.New(t)
-	s := newSend()
-	pvcClient := newPersistentVolumeClaims(testNamespace, s)
-	patches := gomonkey.NewPatches()
-	t.Cleanup(func() {
-		patches.Reset()
-	})
-	return a, s, pvcClient, patches
-}
 
 func TestNewPersistentVolumeClaims(t *testing.T) {
 	assert := assert.New(t)
@@ -184,108 +170,46 @@ func TestPersistentVolumeClaimsStubMethods(t *testing.T) {
 }
 
 func TestPersistentVolumeClaimsGet(t *testing.T) {
-	t.Run("SendSync Error", func(t *testing.T) {
-		assert, s, pvcClient, patches := setupTest(t)
-
-		patches.ApplyMethod(s, "SendSync",
-			func(_ *send, _ *model.Message) (*model.Message, error) {
-				return nil, errors.New("send sync error")
+	for _, tc := range []struct {
+		name     string
+		response *model.Message
+		sendErr  error
+		wantErr  string
+	}{
+		{"SendSync Error", nil, errors.New("send sync error"), "get persistentvolumeclaim from metaManager failed"},
+		{"GetContentData Error", model.NewMessage("").FillBody(make(chan int)), nil, "parse message to persistentvolumeclaim failed"},
+		{"MetaManager Handler Error", model.NewMessage("").BuildRouter(modules.MetaManagerModuleName, "", "", "OtherOperation").FillBody(`{"invalid json`), nil, "unmarshal message to persistentvolumeclaim failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvcClient := newPersistentVolumeClaims(testNamespace, &mockSendInterface{
+				sendSyncFunc: func(*model.Message) (*model.Message, error) {
+					return tc.response, tc.sendErr
+				},
 			})
-
-		result, err := pvcClient.Get(testPVCName, metav1.GetOptions{})
-
-		assert.Error(err)
-		assert.Nil(result)
-		assert.Contains(err.Error(), "get persistentvolumeclaim from metaManager failed")
-	})
-
-	t.Run("GetContentData Error", func(t *testing.T) {
-		assert, s, pvcClient, patches := setupTest(t)
-		mockMsg := &model.Message{}
-
-		patches.ApplyMethod(s, "SendSync",
-			func(_ *send, _ *model.Message) (*model.Message, error) {
-				return mockMsg, nil
-			})
-
-		patches.ApplyMethod(mockMsg, "GetContentData",
-			func(_ *model.Message) ([]byte, error) {
-				return nil, errors.New("get content data error")
-			})
-
-		result, err := pvcClient.Get(testPVCName, metav1.GetOptions{})
-
-		assert.Error(err)
-		assert.Nil(result)
-		assert.Contains(err.Error(), "parse message to persistentvolumeclaim failed")
-	})
-
-	t.Run("MetaManager Handler Error", func(t *testing.T) {
-		assert, s, pvcClient, patches := setupTest(t)
-		mockMsg := &model.Message{}
-
-		patches.ApplyMethod(s, "SendSync",
-			func(_ *send, _ *model.Message) (*model.Message, error) {
-				return mockMsg, nil
-			})
-
-		patches.ApplyMethod(mockMsg, "GetOperation",
-			func(_ *model.Message) string {
-				return "OtherOperation"
-			})
-
-		patches.ApplyMethod(mockMsg, "GetSource",
-			func(_ *model.Message) string {
-				return modules.MetaManagerModuleName
-			})
-
-		patches.ApplyMethod(mockMsg, "GetContentData",
-			func(_ *model.Message) ([]byte, error) {
-				return []byte(`{"invalid json`), nil
-			})
-
-		result, err := pvcClient.Get(testPVCName, metav1.GetOptions{})
-
-		assert.Error(err)
-		assert.Nil(result)
-		assert.Contains(err.Error(), "unmarshal message to persistentvolumeclaim failed")
-	})
+			result, err := pvcClient.Get(testPVCName, metav1.GetOptions{})
+			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, result)
+		})
+	}
 
 	t.Run("Test BuildMsg Parameters", func(t *testing.T) {
-		assert, s, pvcClient, patches := setupTest(t)
-
-		expectedResource := fmt.Sprintf("%s/%s/%s", testNamespace, "persistentvolumeclaim", testPVCName)
-
-		var capturedGroup, capturedResource, capturedSource, capturedDest string
-		var capturedOperation string
-		var capturedContent interface{}
-
-		patches.ApplyFunc(message.BuildMsg,
-			func(group, source, dest, resource string, operation string, content interface{}) *model.Message {
-				capturedGroup = group
-				capturedSource = source
-				capturedDest = dest
-				capturedResource = resource
-				capturedOperation = operation
-				capturedContent = content
-
-				return &model.Message{}
-			})
-
-		patches.ApplyMethod(s, "SendSync",
-			func(_ *send, _ *model.Message) (*model.Message, error) {
+		var sent *model.Message
+		pvcClient := newPersistentVolumeClaims(testNamespace, &mockSendInterface{
+			sendSyncFunc: func(msg *model.Message) (*model.Message, error) {
+				sent = msg
 				return nil, errors.New("some error")
-			})
-
+			},
+		})
 		result, err := pvcClient.Get(testPVCName, metav1.GetOptions{})
-
-		assert.Error(err)
-		assert.Nil(result)
-		assert.Equal(modules.MetaGroup, capturedGroup)
-		assert.Equal("", capturedSource)
-		assert.Equal(modules.EdgedModuleName, capturedDest)
-		assert.Equal(expectedResource, capturedResource)
-		assert.Equal(model.QueryOperation, capturedOperation)
-		assert.Nil(capturedContent)
+		assert.Error(t, err)
+		assert.Nil(t, result)
+		if assert.NotNil(t, sent) {
+			assert.Equal(t, modules.MetaGroup, sent.GetGroup())
+			assert.Empty(t, sent.GetParentID())
+			assert.Equal(t, modules.EdgedModuleName, sent.GetSource())
+			assert.Equal(t, fmt.Sprintf("%s/persistentvolumeclaim/%s", testNamespace, testPVCName), sent.GetResource())
+			assert.Equal(t, model.QueryOperation, sent.GetOperation())
+			assert.Nil(t, sent.GetContent())
+		}
 	})
 }
