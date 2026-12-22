@@ -31,17 +31,21 @@ import (
 // And multiple kube-apiserver initiated requests to this edgecore
 type Session struct {
 	// sessionID indicates the unique id of session
-	sessionID   string
-	internalIP  string
-	httpStatus  bool
-	portForward bool
-	server      *TunnelServer
+	sessionID       string
+	internalIP      string
+	httpStatus      bool
+	gatewayVerified bool
+	portForward     bool
+	server          *TunnelServer
 
 	// tunnel indicates  a tunnel connection between edgecore and cloudcore
 	// default is websocket
 	tunnel stream.SafeWriteTunneler
 	// tunnelClosed indicates whether tunnel closed
 	tunnelClosed atomic.Bool
+	// While publishing the port we must read control frames, but this
+	// session is not yet a route for API requests.
+	publishing atomic.Bool
 
 	// apiServerConn indicates a connection request made by multiple apiserver to one edgecore
 	apiServerConn map[uint64]APIServerConnection

@@ -116,9 +116,9 @@ func (s *StreamServer) getPortForward(r *restful.Request, w *restful.Response) {
 		http.Error(w, "cannot locate pod node", 503)
 		return
 	}
-	session, ok := s.tunnel.getSession(node)
+	session, ok := s.requestSession(req, node)
 	if !ok {
-		if !peer && s.forwardTransport != nil {
+		if !peer && req.Context().Value(gatewaySessionKey{}) == nil && s.forwardTransport != nil {
 			if addr := s.peerAddress(req.Context(), node); addr != "" {
 				proxy := httputil.ReverseProxy{Transport: s.forwardTransport, Rewrite: func(p *httputil.ProxyRequest) {
 					p.Out.URL.Scheme = "https"

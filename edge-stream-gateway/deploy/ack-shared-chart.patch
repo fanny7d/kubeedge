@@ -1,0 +1,43 @@
+--- a/templates/deployment_cloudcore.yaml
++++ b/templates/deployment_cloudcore.yaml
+@@ -102,2 +102,11 @@
+         imagePullPolicy: {{ .Values.cloudCore.image.pullPolicy }}
++        {{- with .Values.cloudCore.streamProbe }}
++        env:
++        - name: KUBEEDGE_STREAM_GATEWAY_CA
++          value: /etc/stream-probe/ca.crt
++        {{- range $name, $value := .binding }}
++        - name: {{ $name }}
++          value: {{ $value | quote }}
++        {{- end }}
++        {{- end }}
+         {{- if .Values.cloudCore.healthProbes.enabled }}
+@@ -141,2 +150,7 @@
+           mountPath: /etc/kubeedge/config
++        {{- with .Values.cloudCore.streamProbe }}
++        - name: stream-probe-ca
++          mountPath: /etc/stream-probe
++          readOnly: true
++        {{- end }}
+         - name: certs
+@@ -155,2 +169,7 @@
+       volumes:
++      {{- with .Values.cloudCore.streamProbe }}
++      - name: stream-probe-ca
++        configMap:
++          name: cloudcore-stream-probe-ca
++      {{- end }}
+       - name: conf
+--- /dev/null
++++ b/templates/stream_probe_ca.yaml
+@@ -0,0 +1,10 @@
++{{- with .Values.cloudCore.streamProbe }}
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: cloudcore-stream-probe-ca
++  namespace: {{ $.Release.Namespace }}
++data:
++  ca.crt: |
++{{ required "streamProbe.clientCA is required" .clientCA | indent 4 }}
++{{- end }}

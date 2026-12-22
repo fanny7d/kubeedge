@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cloudcore-stream-pre
+  namespace: edge-stream-pre
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cloudcore-stream-pre
+  namespace: edge-stream-pre
+subjects:
+  - {kind: ServiceAccount, name: cloudcore-stream-pre, namespace: edge-stream-pre}
+roleRef: {kind: Role, name: probe-read, apiGroup: rbac.authorization.k8s.io}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudcore-stream-pre
+  namespace: edge-stream-pre
+spec:
+  selector: {app: cloudcore-stream-pre}
+  ports:
+    - {name: gateway, port: 10003}
+    - {name: tunnel, port: 10004}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudcore-stream-pre
+  namespace: edge-stream-pre
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: cloudcore-stream-pre}
+  template:
+    metadata:
+      labels: {app: cloudcore-stream-pre}
+    spec:
+      serviceAccountName: cloudcore-stream-pre
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: ${CLOUD_ARCH}
+        kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/edge, operator: DoesNotExist}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: cloudcore
+          image: ${CLOUD_IMAGE}
+          args: ["--isolated-stream"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: TARGET_NODE, value: "${TARGET_NODE}"}
+            - {name: TARGET_NAMESPACE, value: edge-stream-pre}
+            - {name: TARGET_POD, value: stream-probe}
+            - {name: TARGET_UID, value: "${TARGET_UID}"}
+            - {name: TARGET_CONTAINER, value: probe}
+            - {name: TARGET_IMAGE, value: "${PROBE_IMAGE}"}
+            - {name: NODE_CERT_SHA256, value: "${NODE_CERT_SHA256}"}
+            - {name: GATEWAY_CLIENT_CN, value: edge-stream-pre-gateway}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            periodSeconds: 4
+            failureThreshold: 2
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          volumeMounts:
+            - {name: isolated, mountPath: /etc/isolated, readOnly: true}
+      volumes:
+        - name: isolated
+          secret: {secretName: cloudcore-stream-pre-tls, defaultMode: 0440}

@@ -152,7 +152,7 @@ func TestUpdateNodeKubeletEndpoint(t *testing.T) {
 		tunnelPort := testTunnelPort
 		ts := newTunnelServerWithClient(tunnelPort, fakeClient.CoreV1(), time.Millisecond*10, time.Millisecond*300)
 
-		err := ts.updateNodeKubeletEndpoint(testNodeName)
+		err := ts.updateNodeKubeletEndpoint(context.Background(), testNodeName)
 		assert.NoError(t, err)
 
 		node, err := fakeClient.CoreV1().Nodes().Get(context.Background(), testNodeName, metav1.GetOptions{})
@@ -162,7 +162,7 @@ func TestUpdateNodeKubeletEndpoint(t *testing.T) {
 	t.Run("NilKubeClient", func(t *testing.T) {
 		ts := newTunnelServerWithClient(testTunnelPort, nil, time.Millisecond*10, time.Millisecond*100)
 
-		err := ts.updateNodeKubeletEndpoint(testNodeName)
+		err := ts.updateNodeKubeletEndpoint(context.Background(), testNodeName)
 
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "kubeclient is nil")
@@ -174,7 +174,7 @@ func TestUpdateNodeKubeletEndpoint(t *testing.T) {
 		tunnelPort := testTunnelPort
 		ts := newTunnelServerWithClient(tunnelPort, fakeClient.CoreV1(), time.Millisecond*10, time.Millisecond*100)
 
-		err := ts.updateNodeKubeletEndpoint("non-existent-node")
+		err := ts.updateNodeKubeletEndpoint(context.Background(), "non-existent-node")
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to Update KubeletEndpoint Port")
 	})
@@ -191,7 +191,7 @@ func TestUpdateNodeKubeletEndpoint(t *testing.T) {
 		tunnelPort := testTunnelPort
 		ts := newTunnelServerWithClient(tunnelPort, customClient, time.Millisecond*10, time.Millisecond*100)
 
-		err := ts.updateNodeKubeletEndpoint(nodeName)
+		err := ts.updateNodeKubeletEndpoint(context.Background(), nodeName)
 		assert.Error(t, err, "updateNodeKubeletEndpoint should return an error when update fails")
 		assert.Contains(t, err.Error(), "failed to Update KubeletEndpoint Port", "Error message should indicate failure to update")
 	})

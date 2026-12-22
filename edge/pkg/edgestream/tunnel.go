@@ -38,6 +38,7 @@ type localConnection struct {
 }
 
 type TunnelSession struct {
+	binding   *debugBinding
 	Tunnel    stream.SafeWriteTunneler
 	mu        sync.Mutex
 	closed    bool
@@ -108,6 +109,9 @@ func (s *TunnelSession) startConnection(m *stream.Message) error {
 	}
 	if err := json.Unmarshal(m.Data, con); err != nil {
 		return err
+	}
+	if s.binding != nil && !s.binding.allow(con) {
+		return fmt.Errorf("request outside isolated stream binding")
 	}
 	if con.GetMessageID() != m.ConnectID {
 		return fmt.Errorf("connection ID mismatch for %d", m.ConnectID)

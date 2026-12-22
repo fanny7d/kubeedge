@@ -5,6 +5,8 @@ const (
 	SessionKeyInternalIP       = "SessionInternalIP"
 	SessionKeyPortForward      = "X-KubeEdge-Port-Forward"
 	SessionKeyHTTPStatus       = "X-KubeEdge-HTTP-Status"
+	SessionKeyLogUID           = "X-KubeEdge-Log-UID-Supported"
+	PodUIDHeader               = "X-KubeEdge-Pod-Uid"
 )
 
 const (

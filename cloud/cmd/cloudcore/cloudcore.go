@@ -17,14 +17,27 @@ limitations under the License.
 package main
 
 import (
+	"context"
+	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"k8s.io/component-base/logs"
 
 	"github.com/kubeedge/kubeedge/cloud/cmd/cloudcore/app"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudstream"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--isolated-stream" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer stop()
+		if err := cloudstream.RunIsolated(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	command := app.NewCloudCoreCommand()
 	logs.InitLogs()
 	defer logs.FlushLogs()

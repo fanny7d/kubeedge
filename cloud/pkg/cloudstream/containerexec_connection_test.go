@@ -19,6 +19,7 @@ package cloudstream
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"testing"
@@ -244,14 +245,11 @@ func TestServe_Exec(t *testing.T) {
 					r:            r,
 					Conn:         conn,
 					session:      session,
-					edgePeerStop: make(chan struct{}),
+					edgePeerStop: make(chan struct{}, 1),
 					closeChan:    make(chan bool),
 				}
 
-				go func() {
-					time.Sleep(50 * time.Millisecond)
-					execConn.EdgePeerDone() <- struct{}{}
-				}()
+				execConn.SetEdgePeerDone()
 
 				return execConn, cancel
 			},
@@ -279,7 +277,7 @@ func TestServe_Exec(t *testing.T) {
 			case err = <-done:
 			case <-time.After(500 * time.Millisecond):
 				cancel()
-				err = <-done
+				t.Fatal("exec did not stop")
 			}
 
 			if tc.expectedError {
@@ -288,9 +286,7 @@ func TestServe_Exec(t *testing.T) {
 					assert.Contains(err.Error(), tc.errorContains)
 				}
 			} else {
-				if err != nil {
-					t.Logf("Expected no error but got: %v. This is acceptable in this test case.", err)
-				}
+				assert.NoError(err)
 			}
 		})
 	}
@@ -351,4 +347,62 @@ func TestSendConnection_WriteToTunnelError(t *testing.T) {
 	assert.Error(err)
 	assert.Contains(err.Error(), "write error")
 	assert.Nil(connector)
+}
+
+// Notify the test only when Serve has reached the blocking Read.
+type execReadSignal struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (c *execReadSignal) Read(p []byte) (int, error) {
+	select {
+	case <-c.started:
+	default:
+		close(c.started)
+	}
+	return c.Conn.Read(p)
+}
+
+func TestExecStopsWhileReading(t *testing.T) {
+	for _, event := range []string{"client EOF", "cancel", "edge done"} {
+		t.Run(event, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := &execReadSignal{a, make(chan struct{})}
+			tunnel := &MockTunneler{}
+			c := &ContainerExecConnection{
+				ctx: ctx, r: &restful.Request{Request: &http.Request{Method: "POST", URL: &url.URL{}}},
+				MessageID: 1, Conn: conn, session: &Session{tunnel: tunnel},
+				edgePeerStop: make(chan struct{}, 2), closeChan: make(chan bool),
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.Serve() }()
+			select {
+			case <-conn.started:
+			case <-time.After(time.Second):
+				t.Fatal("exec never started")
+			}
+			switch event {
+			case "client EOF":
+				b.Close()
+			case "cancel":
+				cancel()
+			case "edge done":
+				c.SetEdgePeerDone()
+			}
+			select {
+			case err := <-done:
+				assert.NoError(t, err)
+				if event != "edge done" {
+					assert.Equal(t, stream.MessageTypeRemoveConnect, tunnel.lastMessage.MessageType)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("exec read failed to unblock")
+			}
+		})
+	}
 }

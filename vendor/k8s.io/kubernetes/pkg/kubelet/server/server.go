@@ -743,6 +743,11 @@ func (s *Server) getContainerLogs(request *restful.Request, response *restful.Re
 		response.WriteError(http.StatusNotFound, fmt.Errorf("pod %q does not exist", podID))
 		return
 	}
+	ctx, uidErr := kubecontainer.BindLogUID(ctx, request.Request.Header, pod.UID)
+	if uidErr != nil {
+		response.WriteError(http.StatusConflict, uidErr)
+		return
+	}
 	// Check if containerName is valid.
 	if kubecontainer.GetContainerSpec(pod, containerName) == nil {
 		response.WriteError(http.StatusNotFound, fmt.Errorf("container %q not found in pod %q", containerName, podID))
@@ -787,6 +792,10 @@ func (s *Server) getContainerLogs(request *restful.Request, response *restful.Re
 
 	response.Header().Set("Transfer-Encoding", "chunked")
 	if err := s.host.GetKubeletContainerLogs(ctx, kubecontainer.GetPodFullName(pod), containerName, logOptions, stdout, stderr); err != nil {
+		if err == kubecontainer.ErrLogUIDChanged {
+			response.WriteError(http.StatusConflict, err)
+			return
+		}
 		response.WriteError(http.StatusBadRequest, err)
 		return
 	}

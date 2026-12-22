@@ -17,6 +17,9 @@ limitations under the License.
 package cloudstream
 
 import (
+	"k8s.io/klog/v2"
+	"os"
+
 	"github.com/kubeedge/api/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/beehive/pkg/core"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub"
@@ -56,6 +59,14 @@ func (s *cloudStream) Start() {
 	ok := <-cloudhub.DoneTLSTunnelCerts
 	if ok {
 		ts := newTunnelServer(s.tunnelPort)
+		if os.Getenv("KUBEEDGE_STREAM_GATEWAY_CA") != "" {
+			b, err := scopeFromEnv()
+			if err != nil {
+				klog.Exitf("invalid gateway binding: %v", err)
+				return
+			}
+			ts.probe = b
+		}
 
 		// start new tunnel server
 		go ts.Start()

@@ -1472,6 +1472,9 @@ func (kl *Kubelet) GetKubeletContainerLogs(ctx context.Context, podFullName, con
 		podUID = pod.UID
 	}
 
+	if err := kubecontainer.CheckLogUID(ctx, podUID); err != nil {
+		return err
+	}
 	podStatus, found := kl.statusManager.GetPodStatus(podUID)
 	if !found {
 		// If there is no cached status, use the status from the

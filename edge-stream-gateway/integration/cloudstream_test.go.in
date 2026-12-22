@@ -1,0 +1,83 @@
+// Only for the disposable kind cluster. Compile using go test -overlay.
+// The ACK cluster never receives this binary, its SA, or its test issuers.
+package cloudstream
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/websocket"
+	"github.com/kubeedge/kubeedge/edge/pkg/edgestream"
+	"github.com/kubeedge/kubeedge/pkg/stream"
+	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+)
+
+// Launch this only inside the dedicated kind Pod. The real CloudStream and
+// EdgeStream sessions run over a loopback WebSocket. Instead of installing
+// another kubelet, adapt Edged's loopback endpoint to kind's own sandbox.
+func TestKindGateway(t *testing.T) {
+	const ns = "edge-stream-pre"
+	const pod = "stream-probe"
+	uid := os.Getenv("KIND_PROBE_UID")
+	require.NotEmpty(t, uid)
+	cfg, err := rest.InClusterConfig()
+	require.NoError(t, err)
+	dest, err := url.Parse(cfg.Host)
+	require.NoError(t, err)
+	cfg.NextProtos = []string{"http/1.1"}
+	tr, err := rest.TransportFor(cfg)
+	require.NoError(t, err)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/portForward/"+ns+"/"+pod+"/"+uid ||
+			r.Header.Get("Authorization") != "" || r.Header.Get("X-Remote-User") != "" {
+			http.Error(w, "invalid route", 403)
+			return
+		}
+		bridge := httputil.ReverseProxy{Transport: tr, Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(dest)
+			p.Out.URL.Path = "/api/v1/namespaces/" + ns + "/pods/" + pod + "/portforward"
+			p.Out.URL.RawQuery = ""
+			p.Out.Header = stream.PortForwardHeaders(r.Header)
+		}}
+		t.Log("Edged adapter: validated namespace, Pod UID and SPDY upgrade")
+		bridge.ServeHTTP(w, r)
+	})
+	go func() {
+		if err := http.ListenAndServe("127.0.0.1:10350", handler); err != nil {
+			panic(err)
+		}
+	}()
+	s := testReplica(testTunnelPort + 1)
+	_, err = s.tunnel.kubeClient.Pods(ns).Create(context.Background(), &core.Pod{ObjectMeta: meta.ObjectMeta{Name: pod, Namespace: ns}, Spec: core.PodSpec{NodeName: testNodeName}}, meta.CreateOptions{})
+	require.NoError(t, err)
+	s.tunnel.installDefaultHandler()
+	ts := httptest.NewServer(s.tunnel.container)
+	defer ts.Close()
+	headers := http.Header{}
+	headers.Set(stream.SessionKeyHostNameOverride, testNodeName)
+	headers.Set(stream.SessionKeyPortForward, "1")
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/v1/kubeedge/connect", headers)
+	require.NoError(t, err)
+	edge := edgestream.NewTunnelSession(conn)
+	go func() { _ = edge.Serve() }()
+	defer edge.Close()
+	pem, err := os.ReadFile("/cert/client-ca.crt")
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(pem))
+	s.forwardAuth = portForwardAuth{clients: pool, clientName: "edge-stream-pre-gateway"}
+	srv := http.Server{Addr: ":10003", Handler: s.container, TLSConfig: &tls.Config{ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}}
+	t.Log("ready for kind mTLS")
+	require.NoError(t, srv.ListenAndServeTLS("/cert/tls.crt", "/cert/tls.key"))
+}

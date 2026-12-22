@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: edge-stream-pre
+  labels:
+    app.kubernetes.io/part-of: edge-stream-gateway
+    pod-security.kubernetes.io/enforce: restricted

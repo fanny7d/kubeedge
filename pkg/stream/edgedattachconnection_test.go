@@ -222,15 +222,12 @@ func TestReceiveFromCloudStream(t *testing.T) {
 		dataMsg := NewMessage(edgedAttachConn.MessID, MessageTypeData, testData)
 
 		stopChan := make(chan struct{}, 1)
-		go edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 
 		edgedAttachConn.ReadChan <- dataMsg
-
-		time.Sleep(10 * time.Millisecond)
+		close(edgedAttachConn.ReadChan)
+		edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 
 		assert.Equal(testData, attachMockConn.WrittenData)
-
-		close(edgedAttachConn.ReadChan)
 	})
 
 	t.Run("MessageTypeRemoveConnect", func(t *testing.T) {
@@ -238,18 +235,17 @@ func TestReceiveFromCloudStream(t *testing.T) {
 		edgedAttachConn := setupEdgedAttachConn(t)
 
 		stopChan := make(chan struct{}, 1)
-		go edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 
 		removeMsg := NewMessage(edgedAttachConn.MessID, MessageTypeRemoveConnect, nil)
 		edgedAttachConn.ReadChan <- removeMsg
+		close(edgedAttachConn.ReadChan)
+		edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 
 		select {
 		case <-stopChan:
 		case <-time.After(10 * time.Millisecond):
 			t.Error("Did not receive stop signal")
 		}
-
-		close(edgedAttachConn.ReadChan)
 	})
 
 	t.Run("Write error", func(t *testing.T) {
@@ -257,14 +253,11 @@ func TestReceiveFromCloudStream(t *testing.T) {
 		edgedAttachConn := setupEdgedAttachConn(t)
 
 		stopChan := make(chan struct{}, 1)
-		go edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 
 		dataMsg := NewMessage(edgedAttachConn.MessID, MessageTypeData, []byte("test data"))
 		edgedAttachConn.ReadChan <- dataMsg
-
-		time.Sleep(10 * time.Millisecond)
-
 		close(edgedAttachConn.ReadChan)
+		edgedAttachConn.receiveFromCloudStream(attachMockConn, stopChan)
 	})
 }
 
@@ -282,22 +275,10 @@ func TestWrite2CloudStream(t *testing.T) {
 		edgedAttachConn := setupEdgedAttachConn(t)
 
 		stopChan := make(chan struct{}, 1)
-		done := make(chan struct{})
-
-		go func() {
-			edgedAttachConn.write2CloudStream(mockTunnel, attachMockConn, stopChan)
-			close(done)
-		}()
-
-		time.Sleep(10 * time.Millisecond)
-
-		assert.Equal(1, len(mockTunnel.WrittenMessages))
-		assert.Equal([]byte("test data"), mockTunnel.WrittenMessages[0].Data)
-
-		select {
-		case <-done:
-		case <-time.After(100 * time.Millisecond):
-			t.Error("write2CloudStream didn't complete")
+		edgedAttachConn.write2CloudStream(mockTunnel, attachMockConn, stopChan)
+		assert.Len(stopChan, 1)
+		if assert.Len(mockTunnel.WrittenMessages, 1) {
+			assert.Equal([]byte("test data"), mockTunnel.WrittenMessages[0].Data)
 		}
 	})
 

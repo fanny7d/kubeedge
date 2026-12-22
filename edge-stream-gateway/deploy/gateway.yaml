@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge-stream-gateway
+  namespace: edge-stream-pre
+spec:
+  selector: {app: edge-stream-gateway}
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: edge-stream-gateway
+  namespace: edge-stream-pre
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: edge-stream-gateway}
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: {app: edge-stream-gateway}
+    spec:
+      serviceAccountName: edge-stream-gateway
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: ${CLOUD_ARCH}
+        kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/edge, operator: DoesNotExist}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: edge-stream-gateway}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ${GATEWAY_IMAGE}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - {name: POD_NAME, value: stream-probe}
+            - {name: POD_UID, value: "${TARGET_UID}"}
+            - {name: NODE_NAME, value: "${TARGET_NODE}"}
+            - {name: NODE_UID, value: "${TARGET_NODE_UID}"}
+            - {name: ALLOWED_USERS, value: '${ALLOWED_USERS}'}
+            - {name: ISOLATED_CLOUDSTREAM, value: "false"}
+            - {name: ENABLE_PROBE_RELAY, value: "false"}
+            - {name: PROBE_IMAGE, value: "${PROBE_IMAGE}"}
+            - {name: ENABLE_EXEC, value: "false"}
+            - {name: ENABLE_PORT_FORWARD, value: "false"}
+          ports:
+            - {containerPort: 8443, name: https}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            periodSeconds: 4
+            failureThreshold: 2
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 500m, memory: 192Mi}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: stream, mountPath: /stream, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: gateway-serving, defaultMode: 0440}
+        - name: stream
+          secret: {secretName: gateway-upstream, defaultMode: 0440}

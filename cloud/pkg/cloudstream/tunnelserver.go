@@ -29,10 +29,13 @@ import (
 
 	"github.com/emicklei/go-restful"
 	"github.com/gorilla/websocket"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	v1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
 	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
@@ -48,6 +51,8 @@ const (
 )
 
 type TunnelServer struct {
+	isolated  *isolatedScope
+	probe     *isolatedScope
 	container *restful.Container
 	upgrader  websocket.Upgrader
 	sync.Mutex
@@ -150,13 +155,17 @@ func (s *TunnelServer) getSession(key string) (*Session, bool) {
 			session = candidate
 		}
 	}
-	if session == nil || session.tunnelClosed.Load() {
+	if session == nil || session.tunnelClosed.Load() || session.publishing.Load() {
 		return nil, false
 	}
 	return session, true
 }
 
 func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
+	if s.isolated != nil && !s.isolated.verifiedTunnel(r.Request) {
+		http.Error(w, "untrusted node or missing stream capabilities", http.StatusForbidden)
+		return
+	}
 	hostNameOverride := r.HeaderParameter(stream.SessionKeyHostNameOverride)
 	internalIP := r.HeaderParameter(stream.SessionKeyInternalIP)
 	if internalIP == "" {
@@ -170,27 +179,19 @@ func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 	klog.Infof("get a new tunnel agent hostname %v, internalIP %v", hostNameOverride, internalIP)
 
 	session := &Session{
-		tunnel:        stream.NewDefaultTunnel(con),
-		apiServerConn: make(map[uint64]APIServerConnection),
-		apiConnlock:   &sync.RWMutex{},
-		sessionID:     hostNameOverride,
-		portForward:   r.HeaderParameter(stream.SessionKeyPortForward) == "1",
-		httpStatus:    r.HeaderParameter(stream.SessionKeyHTTPStatus) == "1",
-		internalIP:    internalIP,
+		tunnel:          stream.NewDefaultTunnel(con),
+		apiServerConn:   make(map[uint64]APIServerConnection),
+		apiConnlock:     &sync.RWMutex{},
+		sessionID:       hostNameOverride,
+		portForward:     r.HeaderParameter(stream.SessionKeyPortForward) == "1",
+		httpStatus:      r.HeaderParameter(stream.SessionKeyHTTPStatus) == "1",
+		internalIP:      internalIP,
+		gatewayVerified: s.probe != nil && hostNameOverride == s.probe.node && s.probe.verifiedTunnel(r.Request),
 	}
 
 	defer session.Close()
-	err = s.updateNodeKubeletEndpoint(hostNameOverride)
-	if err != nil {
-		msg := stream.NewMessage(0, stream.MessageTypeCloseConnect, []byte(err.Error()))
-		if err := session.tunnel.WriteMessage(msg); err == nil {
-			klog.V(4).Infof("CloudStream send close connection message to edge successfully")
-		} else {
-			klog.Errorf("CloudStream failed to send close connection message to edge, error: %v", err)
-		}
-		return
-	}
-	// EdgeStream 每 5 秒发送 Ping。首次收到后才启用超时，兼容无心跳的旧客户端。
+	// Install the ping handler before any Kubernetes call. Gorilla only
+	// processes heartbeats while reading. Old clients may never send a ping.
 	pong := con.PingHandler()
 	con.SetPingHandler(func(data string) error {
 		if err := con.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
@@ -198,8 +199,33 @@ func (s *TunnelServer) connect(r *restful.Request, w *restful.Response) {
 		}
 		return pong(data)
 	})
+	session.publishing.Store(s.isolated == nil)
 	s.register(session)
-	session.Serve()
+	if s.isolated != nil {
+		session.Serve()
+		return
+	}
+
+	// A status update can take longer than the edge read deadline. Keep the
+	// sole WebSocket reader running during API conflicts. A disconnect (or a
+	// replacement session) stops retries, including an in-flight API call.
+	ctx, cancel := context.WithCancel(r.Request.Context())
+	defer cancel()
+	go func() {
+		defer cancel()
+		session.Serve()
+	}()
+	if err := s.updateNodeKubeletEndpoint(ctx, hostNameOverride); err != nil {
+		if ctx.Err() == nil {
+			klog.Errorf("Cannot publish tunnel for %s: %v", hostNameOverride, err)
+			_ = session.WriteMessageToTunnel(stream.NewMessage(0, stream.MessageTypeCloseConnect, []byte("cannot publish tunnel port")))
+		}
+		return
+	}
+	session.publishing.Store(false)
+	klog.Infof("Tunnel published node=%s port=%d gateway=%t", hostNameOverride, s.tunnelPort, session.gatewayVerified)
+	defer klog.Infof("Tunnel ended node=%s port=%d", hostNameOverride, s.tunnelPort)
+	<-ctx.Done()
 }
 
 func (s *TunnelServer) Start() {
@@ -254,29 +280,54 @@ func (s *TunnelServer) Start() {
 	}
 }
 
-func (s *TunnelServer) updateNodeKubeletEndpoint(nodeName string) error {
+func (s *TunnelServer) updateNodeKubeletEndpoint(ctx context.Context, nodeName string) error {
 	if s.kubeClient == nil {
-		klog.V(4).Info("Skip updating node kubelet endpoint in test mode")
 		return fmt.Errorf("kubeclient is nil, cannot update node kubelet endpoint")
 	}
-	if err := wait.PollImmediate(s.retrySleep, s.updateTimeout, func() (bool, error) {
-		getNode, err := s.kubeClient.Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
-		if err != nil {
-			klog.Errorf("Failed while getting a Node to retry updating node KubeletEndpoint Port, node: %s, error: %v", nodeName, err)
-			return false, nil
+	nodes := s.kubeClient.Nodes()
+	var observed bool
+	var uid types.UID
+	var port int32
+	err := wait.PollUntilContextTimeout(ctx, s.retrySleep, s.updateTimeout, true, func(ctx context.Context) (bool, error) {
+		// Retry unrelated resourceVersion conflicts promptly. If ownership
+		// moved while we were retrying, let the edge reconnect instead of
+		// overwriting the newer replica's port with our stale value.
+		var superseded bool
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			node, err := nodes.Get(ctx, nodeName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current := node.Status.DaemonEndpoints.KubeletEndpoint.Port
+			if observed && (node.UID != uid || current != port) {
+				superseded = true
+				return fmt.Errorf("node identity or tunnel port changed during registration")
+			}
+			uid, port, observed = node.UID, current, true
+			if current == int32(s.tunnelPort) {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			node.Status.DaemonEndpoints.KubeletEndpoint.Port = int32(s.tunnelPort)
+			_, err = nodes.UpdateStatus(ctx, node, metav1.UpdateOptions{})
+			return err
+		})
+		if err == nil {
+			return true, nil
 		}
-
-		getNode.Status.DaemonEndpoints.KubeletEndpoint.Port = int32(s.tunnelPort)
-		_, err = s.kubeClient.Nodes().UpdateStatus(context.Background(), getNode, metav1.UpdateOptions{})
-		if err != nil {
-			klog.Errorf("Failed to update node KubeletEndpoint Port, node: %s, tunnelPort: %d, err: %v", nodeName, s.tunnelPort, err)
-			return false, nil
+		if superseded || ctx.Err() != nil || apierrors.IsConflict(err) {
+			return false, err
 		}
-		return true, nil
-	}); err != nil {
-		klog.Errorf("Update KubeletEndpoint Port of Node '%v' error: %v. ", nodeName, err)
-		return fmt.Errorf("failed to Update KubeletEndpoint Port")
+		klog.Warningf("Retrying tunnel port %d for %s: %v", s.tunnelPort, nodeName, err)
+		return false, nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to Update KubeletEndpoint Port: %w", err)
 	}
-	klog.V(4).Infof("Update node KubeletEndpoint Port successfully, node: %s, tunnelPort: %d", nodeName, s.tunnelPort)
 	return nil
 }

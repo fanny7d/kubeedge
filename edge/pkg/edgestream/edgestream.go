@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -50,6 +51,7 @@ const (
 )
 
 type edgestream struct {
+	binding          *debugBinding
 	enable           bool
 	hostnameOverride string
 	nodeIP           string
@@ -114,6 +116,12 @@ func (e *edgestream) Start() {
 	}
 
 	ctx := beehiveContext.GetContext()
+	if name := os.Getenv("KUBEEDGE_STREAM_CANARY"); name != "" {
+		go e.runCanary(ctx, name, cert)
+	}
+	e.maintain(ctx, serverURL, tlsConfig)
+}
+func (e *edgestream) maintain(ctx context.Context, serverURL url.URL, tlsConfig *tls.Config) {
 	backoff := newEdgeStreamReconnectBackoff(edgeStreamReconnectJitter)
 	for ctx.Err() == nil {
 		// The first attempt is immediate. Dial time and a silent peer must
@@ -188,6 +196,7 @@ func (e *edgestream) connect(ctx context.Context, url url.URL, tlsConfig *tls.Co
 	header.Add(stream.SessionKeyHostNameOverride, e.hostnameOverride)
 	header.Add(stream.SessionKeyInternalIP, nodeIP)
 	header.Set(stream.SessionKeyHTTPStatus, "1")
+	header.Set(stream.SessionKeyLogUID, "1")
 	header.Set(stream.SessionKeyPortForward, "1")
 
 	con, _, err := dial.DialContext(ctx, url.String(), header)
@@ -195,7 +204,8 @@ func (e *edgestream) connect(ctx context.Context, url url.URL, tlsConfig *tls.Co
 		return 0, fmt.Errorf("dial %s: %w", url.String(), err)
 	}
 	session := newTunnelSession(con, time.Duration(config.Config.ReadDeadline)*time.Second, time.Duration(config.Config.WriteDeadline)*time.Second)
-	klog.Infof("EdgeStream tunnel connected to %s", con.RemoteAddr())
+	session.binding = e.binding
+	klog.Infof("EdgeStream tunnel connected to %s via %s", url.Host, con.RemoteAddr())
 	err = session.serve(ctx)
 	return session.healthyFor, err
 }

@@ -221,7 +221,7 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 
 	// 新版等待 Edged 的真实状态，旧版沿用首段数据或正常 EOF。注销后检查 started，
 	// 与 Session.ProxyTunnelMessageToApiserver 的读锁同步，避免并发写响应。
-	session, ok := s.tunnel.getSession(key)
+	session, ok := s.requestSession(req, key)
 	err := errTunnelClosed
 	if ok {
 		err = s.readLocal(session, r, out, logs)
@@ -230,7 +230,7 @@ func (s *StreamServer) serveRead(r *restful.Request, w *restful.Response, key st
 		return
 	}
 
-	if !forwarded && s.forwardRead(w.ResponseWriter, req, key, logs, out) {
+	if !forwarded && req.Context().Value(gatewaySessionKey{}) == nil && s.forwardRead(w.ResponseWriter, req, key, logs, out) {
 		return
 	}
 	status := http.StatusServiceUnavailable
@@ -308,7 +308,7 @@ func (s *StreamServer) getExec(request *restful.Request, response *restful.Respo
 		err = fmt.Errorf("can not get session key: %v", err)
 		return
 	}
-	session, ok := s.tunnel.getSession(sessionKey)
+	session, ok := s.requestSession(request.Request, sessionKey)
 	if !ok {
 		err = fmt.Errorf("exec: can not find %v session ", sessionKey)
 		return
@@ -377,7 +377,7 @@ func (s *StreamServer) getAttach(request *restful.Request, response *restful.Res
 		err = fmt.Errorf("can not get session key: %v", err)
 		return
 	}
-	session, ok := s.tunnel.getSession(sessionKey)
+	session, ok := s.requestSession(request.Request, sessionKey)
 	if !ok {
 		err = fmt.Errorf("attach: can not find %v session ", sessionKey)
 		return
@@ -448,6 +448,15 @@ func (s *StreamServer) getSessionKey(req *http.Request) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("get pod %s/%s failed: %w", namespaceName, podName, err)
 	}
+	if b := s.tunnel.probe; b != nil {
+		_, bound := req.Context().Value(gatewaySessionKey{}).(*Session)
+		if (bound && !b.matches(pod)) || (!bound && namespaceName == b.ns && podName == b.pod) {
+			return "", fmt.Errorf("gateway binding mismatch")
+		}
+	}
+	if s.tunnel.isolated != nil && !s.tunnel.isolated.matches(pod) {
+		return "", fmt.Errorf("stale isolated Pod binding")
+	}
 	return pod.Spec.NodeName, nil
 }
 
@@ -465,10 +474,15 @@ func (s *StreamServer) Start() {
 	s.peerTransport = newPeerTransport(pool)
 
 	clientCAs := s.configurePortForward(pool, config.Config.TLSStreamCertFile, config.Config.TLSStreamPrivateKeyFile)
+	handler, err := s.sharedHandler(clientCAs, os.Getenv("KUBEEDGE_STREAM_GATEWAY_CA"))
+	if err != nil {
+		klog.Exitf("CloudStream gateway: %v", err)
+		return
+	}
 	startK3s(s)
 	streamServer := &http.Server{
 		Addr:    fmt.Sprintf(":%d", config.Config.StreamPort),
-		Handler: s.container,
+		Handler: handler,
 		TLSConfig: &tls.Config{
 			ClientCAs: clientCAs,
 			// Populate PeerCertificates in requests, but don't reject connections without verified certificates

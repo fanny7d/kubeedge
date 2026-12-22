@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: kind-port, namespace: kubeedge}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: kind-port, namespace: edge-stream-pre}
+rules:
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    resourceNames: ["stream-probe"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: kind-port, namespace: edge-stream-pre}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: kind-port}
+subjects:
+  - {kind: ServiceAccount, name: kind-port, namespace: kubeedge}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: cloudcore, namespace: kubeedge}
+spec:
+  selector: {app: kind-backend}
+  ports: [{port: 10003, protocol: TCP}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cloudcore-kind-test
+  namespace: kubeedge
+  labels: {app: kind-backend}
+spec:
+  serviceAccountName: kind-port
+  containers:
+    - name: kind
+      image: localhost/edge-stream:kind-image
+      imagePullPolicy: Never
+      args: ["-test.run=^TestKindGateway$", "-test.v", "-test.timeout=0"]
+      env:
+        - {name: KIND_PROBE_UID, value: "${TARGET_UID}"}
+      volumeMounts:
+        - {name: cert, mountPath: /cert, readOnly: true}
+  volumes:
+    - name: cert
+      secret: {secretName: kind-backend}

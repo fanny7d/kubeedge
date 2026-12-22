@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"github.com/emicklei/go-restful"
 	"k8s.io/klog/v2"
@@ -62,6 +63,9 @@ func (c *ContainerExecConnection) SetEdgePeerDone() {
 	case <-c.closeChan:
 		return
 	case c.EdgePeerDone() <- struct{}{}:
+		if c.Conn != nil {
+			_ = c.Conn.SetReadDeadline(time.Now())
+		}
 		klog.V(6).Infof("success send channel deleting connection with messageID %v", c.MessageID)
 	}
 }
@@ -118,38 +122,37 @@ func (c *ContainerExecConnection) Serve() error {
 		klog.Errorf("max retry count reached when send %s message to edge", msg.MessageType)
 	}
 
-	var data [256]byte
+	// A hijacked connection can block in Read until the remote stream ends.
+	stop := context.AfterFunc(c.ctx, func() { _ = c.Conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	var data [4096]byte
 	for {
 		select {
 		case <-c.ctx.Done():
-			// if apiserver request end, send close message to edge
 			sendCloseMessage()
 			return nil
 		case <-c.EdgePeerDone():
-			klog.V(6).Infof("%s find edge peer done, so stop this connection", c.String())
-			return fmt.Errorf("%s find edge peer done, so stop this connection", c.String())
+			return fmt.Errorf("%s find edge peer done, so stop exec connection", c.String())
 		default:
 		}
-		func() {
-			n, err := c.Conn.Read(data[:])
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					klog.Errorf("%s failed to read from client: %v", c.String(), err)
-					return
-				}
-				klog.V(6).Infof("%s read EOF from client", c.String())
-				sendCloseMessage()
-				return
+		n, readErr := c.Conn.Read(data[:])
+		if n > 0 {
+			if err := c.WriteToTunnel(stream.NewMessage(connector.GetMessageID(), stream.MessageTypeData, data[:n])); err != nil {
+				return err
 			}
-			if n <= 0 {
-				return
+		}
+		if readErr != nil {
+			select {
+			case <-c.EdgePeerDone():
+				return nil
+			default:
 			}
-			msg := stream.NewMessage(connector.GetMessageID(), stream.MessageTypeData, data[:n])
-			if err := c.WriteToTunnel(msg); err != nil {
-				klog.Errorf("%s failed to write to tunnel server, err: %v", c.String(), err)
-				return
+			sendCloseMessage()
+			if errors.Is(readErr, io.EOF) || c.ctx.Err() != nil {
+				return nil
 			}
-		}()
+			return readErr
+		}
 	}
 }
 

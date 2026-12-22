@@ -1,0 +1,12 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  namespace: edge-stream-pre
+  name: cloudcore-stream-pre
+spec:
+  parentRefs:
+    - {name: eg, namespace: envoy-gateway-system, sectionName: cc-stream-pre-771}
+  hostnames: ["${TUNNEL_SNI}"]
+  rules:
+    - backendRefs:
+        - {name: cloudcore-stream-pre, port: 10004}

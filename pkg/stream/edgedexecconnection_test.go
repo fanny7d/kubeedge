@@ -163,9 +163,7 @@ func TestExecConnection_write2CloudStream(t *testing.T) {
 		MessID: uint64(100),
 	}
 
-	go edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
-
-	time.Sleep(100 * time.Millisecond)
+	edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
 
 	assert.Equal(1, len(mockTunneler.Messages))
 	assert.Equal(MessageTypeData, mockTunneler.Messages[0].MessageType)
@@ -188,9 +186,7 @@ func TestExecConnection_write2CloudStream_ReadError(t *testing.T) {
 		MessID: uint64(100),
 	}
 
-	go edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
-
-	time.Sleep(100 * time.Millisecond)
+	edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
 
 	assert.Equal(0, len(mockTunneler.Messages))
 	assert.Equal(1, len(stop))
@@ -212,9 +208,7 @@ func TestExecConnection_write2CloudStream_WriteError(t *testing.T) {
 		MessID: uint64(100),
 	}
 
-	go edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
-
-	time.Sleep(100 * time.Millisecond)
+	edgedExecConn.write2CloudStream(mockTunneler, execMockConn, stop)
 
 	assert.Equal(1, len(stop))
 }
