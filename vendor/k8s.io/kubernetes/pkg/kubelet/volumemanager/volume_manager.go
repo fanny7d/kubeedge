@@ -230,6 +230,8 @@ func NewVolumeManager(
 		vm.desiredStateOfWorld,
 		vm.actualStateOfWorld,
 		vm.desiredStateOfWorldPopulator.HasAddedPods,
+		podStateProvider.ShouldPodRuntimeBeRemoved,
+		kubeContainerRuntime.GetPods,
 		vm.operationExecutor,
 		mounter,
 		hostutil,

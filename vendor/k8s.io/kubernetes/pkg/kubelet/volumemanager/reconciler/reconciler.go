@@ -28,6 +28,7 @@ func (rc *reconciler) Run(stopCh <-chan struct{}) {
 }
 
 func (rc *reconciler) reconcile() {
+	rc.emptyDirGuard.reset()
 	readyToUnmount := rc.readyToUnmount()
 	if readyToUnmount {
 		// Unmounts are triggered before mounts so that a volume that was

@@ -17,6 +17,7 @@ limitations under the License.
 package reconciler
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/util/goroutinemap/exponentialbackoff"
 	volumepkg "k8s.io/kubernetes/pkg/volume"
@@ -96,12 +98,15 @@ func NewReconciler(
 	desiredStateOfWorld cache.DesiredStateOfWorld,
 	actualStateOfWorld cache.ActualStateOfWorld,
 	populatorHasAddedPods func() bool,
+	runtimeRemovable func(types.UID) bool,
+	getPods func(context.Context, bool) ([]*kubecontainer.Pod, error),
 	operationExecutor operationexecutor.OperationExecutor,
 	mounter mount.Interface,
 	hostutil hostutil.HostUtils,
 	volumePluginMgr *volumepkg.VolumePluginMgr,
 	kubeletPodsDir string) Reconciler {
 	return &reconciler{
+		emptyDirGuard:                   emptyDirGuard{runtimeRemovable: runtimeRemovable, getPods: getPods},
 		kubeClient:                      kubeClient,
 		controllerAttachDetachEnabled:   controllerAttachDetachEnabled,
 		loopSleepDuration:               loopSleepDuration,
@@ -123,6 +128,7 @@ func NewReconciler(
 }
 
 type reconciler struct {
+	emptyDirGuard                 emptyDirGuard
 	kubeClient                    clientset.Interface
 	controllerAttachDetachEnabled bool
 	loopSleepDuration             time.Duration
@@ -151,6 +157,9 @@ func (rc *reconciler) unmountVolumes() {
 			continue
 		}
 		if !rc.desiredStateOfWorld.PodExistsInVolume(mountedVolume.PodName, mountedVolume.VolumeName, mountedVolume.SELinuxMountContext) {
+			if rc.emptyDirGuard.inUse(mountedVolume.PluginName, types.UID(mountedVolume.PodName)) {
+				continue
+			}
 			// Volume is mounted, unmount it
 			klog.V(5).InfoS(mountedVolume.GenerateMsgDetailed("Starting operationExecutor.UnmountVolume", ""))
 			err := rc.operationExecutor.UnmountVolume(

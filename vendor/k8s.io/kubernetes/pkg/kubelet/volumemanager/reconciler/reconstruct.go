@@ -152,6 +152,7 @@ func (rc *reconciler) cleanOrphanVolumes() {
 		return
 	}
 
+	deferred := rc.volumesFailedReconstruction[:0]
 	for _, volume := range rc.volumesFailedReconstruction {
 		if rc.desiredStateOfWorld.VolumeExistsWithSpecName(volume.podName, volume.volumeSpecName) {
 			// Some pod needs the volume, don't clean it up and hope that
@@ -159,13 +160,16 @@ func (rc *reconciler) cleanOrphanVolumes() {
 			klog.V(4).InfoS("Volume exists in desired state, skip cleaning up mounts", "podName", volume.podName, "volumeSpecName", volume.volumeSpecName)
 			continue
 		}
+		if rc.emptyDirGuard.inUse(volume.pluginName, types.UID(volume.podName)) {
+			deferred = append(deferred, volume)
+			continue
+		}
 		klog.InfoS("Cleaning up mounts for volume that could not be reconstructed", "podName", volume.podName, "volumeSpecName", volume.volumeSpecName)
 		rc.cleanupMounts(volume)
 	}
 
-	klog.V(2).InfoS("Orphan volume cleanup finished")
-	// Clean the cache, cleanup is one shot operation.
-	rc.volumesFailedReconstruction = make([]podVolume, 0)
+	clear(rc.volumesFailedReconstruction[len(deferred):])
+	rc.volumesFailedReconstruction = deferred
 }
 
 // updateReconstructedFromNodeStatus tries to file devicePaths of reconstructed volumes from
